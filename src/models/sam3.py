@@ -35,6 +35,7 @@ from viam.resource.types import Model, ModelFamily
 from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
+from models.accelerator import accelerator_guard, is_fatal_accelerator_error
 from models.boxes import RawDetection, detections_from_processor_state, detections_from_video_outputs
 from models.common import (
     SAM3_MODEL_ID,
@@ -259,12 +260,13 @@ class Sam3(Vision, EasyResource):
 
     def _run_image_on_array(self, image_np: np.ndarray) -> List[Detection]:
         pil = numpy_to_pil(image_np)
-        with sam3_amp_context(self._device):
-            state = self._processor.set_image(pil)
-            state = self._processor.set_text_prompt(self._label, state)
-        raw = detections_from_processor_state(
-            state, self._label, min_score=self._confidence_threshold
-        )
+        with accelerator_guard():
+            with sam3_amp_context(self._device):
+                state = self._processor.set_image(pil)
+                state = self._processor.set_text_prompt(self._label, state)
+            raw = detections_from_processor_state(
+                state, self._label, min_score=self._confidence_threshold
+            )
         return [_to_viam(d) for d in raw]
 
     def _run_image_propagation(self, image_np: np.ndarray, frame_idx: int) -> List[Detection]:
@@ -280,7 +282,16 @@ class Sam3(Vision, EasyResource):
             return
         width, height = self._last_frame_size
         LOGGER.debug(f"Running SAM3 video propagation on {window_size} frames, prompt={self._label!r}")
+        with accelerator_guard():
+            self._propagate_window(width, height)
 
+        self._frames_since_propagation = 0
+        LOGGER.debug(
+            f"Propagation complete: {sum(1 for v in self._detections.values() if v)}/"
+            f"{window_size} frames with detections"
+        )
+
+    def _propagate_window(self, width: int, height: int) -> None:
         predictor = self._video_predictor
         response = predictor.handle_request(
             dict(
@@ -330,12 +341,6 @@ class Sam3(Vision, EasyResource):
             except Exception as err:
                 LOGGER.debug(f"close_session: {err}")
 
-        self._frames_since_propagation = 0
-        LOGGER.debug(
-            f"Propagation complete: {sum(1 for v in self._detections.values() if v)}/"
-            f"{window_size} frames with detections"
-        )
-
     def _detect_frame(self, image_np: np.ndarray) -> List[Detection]:
         frame_idx = self._save_frame(image_np)
         if self._use_video and self._video_predictor is not None:
@@ -343,6 +348,8 @@ class Sam3(Vision, EasyResource):
                 try:
                     self._run_video_propagation()
                 except Exception as err:
+                    if is_fatal_accelerator_error(err):
+                        raise
                     LOGGER.warning(
                         f"Video propagation failed ({err}); using per-frame image detection"
                     )

@@ -80,6 +80,34 @@ def wrap_checkpoint_error(err: BaseException) -> BaseException:
     return err
 
 
+class AcceleratorRequiredError(RuntimeError):
+    """Raised when SAM3 cannot be built because it needs a GPU that is not usable."""
+
+
+def wrap_model_build_error(err: BaseException, device: str) -> BaseException:
+    """Rewrite a model build failure into an actionable error.
+
+    The sam3 package allocates CUDA tensors in some constructors whatever
+    device is requested. Without a usable GPU the build then dies inside
+    torch's CUDA init with an error that names neither SAM3 nor the cause.
+    """
+    wrapped = wrap_checkpoint_error(err)
+    if wrapped is not err or device == "cuda":
+        return wrapped
+    text = str(err).lower()
+    if "cuda" not in text and "nvidia" not in text:
+        return err
+    reason = _cpu_fallback_reason()
+    message = (
+        f"SAM3 needs a GPU on this machine and none is usable: {reason}. "
+        f"The installed sam3 package allocates on CUDA while building the model, so it "
+        f"cannot fall back to {device}."
+    )
+    if str(err).strip().rstrip(".") not in reason:
+        message += f" Original error: {err}"
+    return AcceleratorRequiredError(message)
+
+
 def torch_build_info() -> Dict[str, str]:
     """Describe the bundled torch build. Useful for diagnosing CPU fallback remotely."""
     import torch
@@ -110,12 +138,34 @@ def _cpu_fallback_reason() -> str:
     except Exception as err:  # pragma: no cover - depends on driver state
         return f"{vendor} runtime is bundled but querying devices failed: {err}"
     if count == 0:
+        init_error = _accelerator_init_error()
+        if init_error:
+            return (
+                f"{vendor} runtime is bundled but failed to initialize: {init_error}. "
+                f"Check `nvidia-smi` (or `rocm-smi`) and `dmesg` on the machine; a GPU "
+                f"the driver reports as hung or lost usually needs a reboot"
+            )
         return (
             f"{vendor} runtime is bundled but no device is visible — check that the "
             f"GPU driver is installed and loaded, that the module's user can access "
             f"the device nodes, and that CUDA_VISIBLE_DEVICES is not restricting it"
         )
     return f"{vendor} reports {count} device(s) but torch considers none usable"
+
+
+def _accelerator_init_error() -> Optional[str]:
+    """Return the driver's own reason the GPU is unusable, if it gives one.
+
+    `torch.cuda.is_available()` and `device_count()` swallow initialization
+    errors and report zero devices; `torch.cuda.init()` raises them.
+    """
+    import torch
+
+    try:
+        torch.cuda.init()
+    except Exception as err:
+        return str(err).strip().rstrip(".")
+    return None
 
 
 def select_device() -> str:

@@ -1,0 +1,259 @@
+"""A lost CUDA context restarts the module; weights are loaded once per process."""
+
+import threading
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from models import accelerator, loader
+from models.sam3 import Sam3
+from models.sam3_segments import Sam3Segments
+
+LAUNCH_FAILURE = (
+    "CUDA error: unspecified launch failure\n"
+    "Search for `cudaErrorLaunchFailure' in "
+    "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html"
+)
+
+
+@pytest.fixture
+def exits(monkeypatch):
+    """Record process exits instead of performing them."""
+    calls = []
+    done = threading.Event()
+
+    def fake_exit():
+        calls.append(1)
+        done.set()
+
+    monkeypatch.setattr(accelerator, "_exit_process", fake_exit)
+    monkeypatch.setattr(accelerator, "RESTART_DELAY_SECONDS", 0.01)
+    monkeypatch.setattr(accelerator, "_restart_requested", False)
+    return SimpleNamespace(calls=calls, done=done)
+
+
+@pytest.fixture
+def fake_sam3(monkeypatch):
+    """Replace the SAM3 builders so no checkpoint is read."""
+    import sam3.model.sam3_image_processor as processor_module
+    import sam3.model_builder as builder_module
+
+    built = []
+
+    def build_image_model(**kwargs):
+        built.append(kwargs)
+        return object()
+
+    class FakeProcessor:
+        def __init__(self, model, device, confidence_threshold):
+            self.model = model
+            self.device = device
+            self.confidence_threshold = confidence_threshold
+
+    monkeypatch.setattr(builder_module, "build_sam3_image_model", build_image_model)
+    monkeypatch.setattr(processor_module, "Sam3Processor", FakeProcessor)
+    monkeypatch.setattr(loader, "resolve_checkpoint_path", lambda: "/fake/sam3.pt")
+    monkeypatch.setattr(loader, "_image_models", {})
+    monkeypatch.setattr(loader, "_video_predictors", {})
+    return built
+
+
+def test_launch_failure_from_the_vino2_log_is_fatal():
+    assert accelerator.is_fatal_accelerator_error(RuntimeError(LAUNCH_FAILURE))
+
+
+def test_torch_accelerator_error_is_fatal():
+    import torch
+
+    error_type = getattr(torch, "AcceleratorError", None)
+    if error_type is None:
+        pytest.skip("this torch predates AcceleratorError")
+    assert accelerator.is_fatal_accelerator_error(error_type(LAUNCH_FAILURE))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "an illegal memory access was encountered",
+        "the launch timed out and was terminated",
+        "device-side assert triggered",
+        "hardware stack error",
+        "an illegal instruction was encountered",
+        "misaligned address",
+        "operation not supported on global/shared address space",
+        "invalid program counter",
+        "tensor memory not completely freed",
+        "Invalid access of peer GPU memory over nvlink or a hardware error",
+        "the MPS client has been terminated by the server",
+        "an async error has occured in external entity outside of CUDA",
+    ],
+)
+def test_every_error_nvidia_documents_as_needing_a_relaunch_is_fatal(message):
+    """Strings are cudaGetErrorString output from libcudart."""
+    assert accelerator.is_fatal_accelerator_error(RuntimeError(f"CUDA error: {message}"))
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB"),
+        RuntimeError("CUDA error: out of memory"),
+        RuntimeError("CUDA error: no kernel image is available for execution on the device"),
+        RuntimeError("CUDA error: invalid device ordinal"),
+        RuntimeError("CUDA error: uncorrectable ECC error encountered"),
+        RuntimeError("CUDA error: unknown error"),
+        RuntimeError(
+            "CUDA unknown error - this may be due to an incorrectly set up environment, "
+            "e.g. changing env variable CUDA_VISIBLE_DEVICES after program start."
+        ),
+        RuntimeError("mat1 and mat2 must have the same dtype, but got BFloat16 and Float"),
+        ValueError("unspecified launch failure"),
+    ],
+)
+def test_errors_a_restart_cannot_fix_are_not_fatal(err):
+    assert not accelerator.is_fatal_accelerator_error(err)
+
+
+def test_fatal_error_is_found_behind_a_wrapping_exception():
+    try:
+        try:
+            raise RuntimeError(LAUNCH_FAILURE)
+        except RuntimeError as cause:
+            raise ValueError("propagation failed") from cause
+    except ValueError as wrapped:
+        assert accelerator.is_fatal_accelerator_error(wrapped)
+
+
+def test_guard_exits_once_and_still_raises_to_the_caller(exits):
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="unspecified launch failure"):
+            with accelerator.accelerator_guard():
+                raise RuntimeError(LAUNCH_FAILURE)
+    assert exits.done.wait(timeout=2)
+    assert exits.calls == [1]
+
+
+def test_guard_leaves_recoverable_errors_alone(exits):
+    with pytest.raises(RuntimeError, match="out of memory"):
+        with accelerator.accelerator_guard():
+            raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+    assert not exits.done.wait(timeout=0.1)
+    assert exits.calls == []
+
+
+def test_cpu_build_that_needs_cuda_raises_an_actionable_error(fake_sam3, monkeypatch):
+    import sam3.model_builder as builder_module
+
+    from models.common import AcceleratorRequiredError
+
+    def build_image_model(**kwargs):
+        raise RuntimeError("Found no NVIDIA driver on your system.")
+
+    monkeypatch.setattr(builder_module, "build_sam3_image_model", build_image_model)
+
+    with pytest.raises(AcceleratorRequiredError, match="cannot fall back to cpu"):
+        loader.load_image_processor("cpu")
+    assert loader._image_models == {}
+
+
+def test_two_resources_share_one_image_model(fake_sam3):
+    left = loader.load_image_processor("cuda", confidence_threshold=0.3)
+    right = loader.load_image_processor("cuda", confidence_threshold=0.7)
+
+    assert len(fake_sam3) == 1
+    assert left.model is right.model
+    assert left is not right
+    assert left.confidence_threshold == 0.3
+    assert right.confidence_threshold == 0.7
+
+
+def test_each_device_gets_its_own_image_model(fake_sam3):
+    on_gpu = loader.load_image_processor("cuda")
+    on_cpu = loader.load_image_processor("cpu")
+
+    assert len(fake_sam3) == 2
+    assert on_gpu.model is not on_cpu.model
+
+
+def test_video_predictor_is_shared_and_a_failed_load_is_retried(fake_sam3, monkeypatch):
+    attempts = []
+
+    class FakePredictor:
+        def __init__(self, device):
+            attempts.append(device)
+            if len(attempts) == 1:
+                raise RuntimeError("checkpoint is truncated")
+
+    monkeypatch.setattr(loader, "DeviceAwareSam3VideoPredictor", FakePredictor)
+
+    with pytest.raises(RuntimeError, match="truncated"):
+        loader.load_video_predictor("cuda")
+    first = loader.load_video_predictor("cuda")
+    second = loader.load_video_predictor("cuda")
+
+    assert first is second
+    assert attempts == ["cuda", "cuda"]
+
+
+class _MasksThatFaultOnReadback:
+    """CUDA reports a kernel fault at the next sync point, not at the forward."""
+
+    def detach(self):
+        return self
+
+    def float(self):
+        return self
+
+    def cpu(self):
+        raise RuntimeError(LAUNCH_FAILURE)
+
+
+def test_segments_fault_while_copying_masks_to_cpu_restarts_the_module(exits, monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch, "Tensor", _MasksThatFaultOnReadback)
+    processor = MagicMock()
+    processor.set_text_prompt.return_value = {
+        "boxes": np.array([[10.0, 20.0, 30.0, 40.0]]),
+        "scores": np.array([0.9]),
+        "masks": _MasksThatFaultOnReadback(),
+    }
+    svc = Sam3Segments.__new__(Sam3Segments)
+    svc._lock = threading.Lock()
+    svc._device = "cpu"
+    svc._processor = processor
+    svc._label = "stemless wine glass"
+    svc._confidence_threshold = 0.5
+
+    with pytest.raises(RuntimeError, match="unspecified launch failure"):
+        svc._sam3_text_prompt(np.zeros((80, 100, 3), dtype=np.uint8))
+    assert exits.done.wait(timeout=2)
+
+
+def test_tracker_does_not_fall_back_to_image_detection_on_a_dead_context(exits, tmp_path):
+    predictor = MagicMock()
+    predictor.handle_request.side_effect = RuntimeError(LAUNCH_FAILURE)
+    processor = MagicMock()
+    svc = Sam3.__new__(Sam3)
+    svc._device = "cpu"
+    svc._label = "cup"
+    svc._confidence_threshold = 0.5
+    svc._initial_point = None
+    svc._processor = processor
+    svc._video_predictor = predictor
+    svc._use_video = True
+    svc._frame_dir = str(tmp_path)
+    svc._frame_count = 0
+    svc._window_start = 0
+    svc._frames_since_propagation = 0
+    svc._propagation_interval = 1
+    svc._max_frames = 300
+    svc._detections = {}
+    svc._last_detections = []
+
+    with pytest.raises(RuntimeError, match="unspecified launch failure"):
+        svc._detect_frame(np.zeros((80, 100, 3), dtype=np.uint8))
+    processor.set_image.assert_not_called()
+    assert exits.done.wait(timeout=2)
