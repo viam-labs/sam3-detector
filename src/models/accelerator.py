@@ -1,0 +1,128 @@
+"""Process-wide guard for SAM3 work on the GPU.
+
+Every resource in this module process uses the same SAM3 weights (see
+`models.loader`), so one lock serializes model work instead of one lock per
+resource.
+
+Some CUDA errors cannot be recovered from inside the process. The driver
+invalidates the context, every later call fails with the same error, and
+viam-server keeps reporting the resource as ready because nothing tells it
+otherwise. The guard logs the failure and exits the process instead:
+viam-server restarts a module that exits unexpectedly and re-adds its
+resources, which gives them a new CUDA context.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import traceback
+from contextlib import contextmanager
+from typing import Iterator
+
+from viam.logging import getLogger
+
+LOGGER = getLogger(__name__)
+
+ACCELERATOR_LOCK = threading.RLock()
+
+# Kernel faults after which the CUDA context stays broken for the life of the
+# process. Errors a restart cannot fix, such as out of memory or a GPU this
+# torch build does not support, are left out on purpose: exiting on those
+# would only loop.
+CONTEXT_LOST_MARKERS = (
+    "unspecified launch failure",
+    "illegal memory access",
+    "illegal instruction",
+    "misaligned address",
+    "hardware stack error",
+    "invalid program counter",
+    "device-side assert",
+    "uncorrectable ecc",
+    "launch timed out",
+)
+
+RESTART_EXIT_CODE = 1
+# Long enough for the failing request to return its error and for the log
+# lines below to reach viam-server, which forwards them asynchronously.
+RESTART_DELAY_SECONDS = 1.0
+
+_restart_lock = threading.Lock()
+_restart_requested = False
+
+
+def _error_chain(err: BaseException) -> Iterator[BaseException]:
+    seen = set()
+    current = err
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def is_fatal_accelerator_error(err: BaseException) -> bool:
+    """True when `err` means this process can no longer use the GPU."""
+    for link in _error_chain(err):
+        if not isinstance(link, RuntimeError):
+            continue
+        text = str(link).lower()
+        if "cuda error" not in text and "hip error" not in text:
+            continue
+        if any(marker in text for marker in CONTEXT_LOST_MARKERS):
+            return True
+    return False
+
+
+def _exit_process() -> None:
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # os._exit rather than sys.exit: interpreter teardown runs torch destructors
+    # against the dead context and can hang, and SystemExit raised from a timer
+    # thread would not stop the process at all.
+    os._exit(RESTART_EXIT_CODE)
+
+
+def request_module_restart(err: BaseException) -> None:
+    """Log `err` and exit shortly after, so viam-server starts a new process.
+
+    Safe to call repeatedly; only the first call schedules the exit.
+    """
+    global _restart_requested
+    with _restart_lock:
+        if _restart_requested:
+            return
+        _restart_requested = True
+
+    trace = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+    message = (
+        f"Unrecoverable GPU error: {err}\n"
+        f"The CUDA context of this process is lost and every later inference "
+        f"would fail. Exiting in {RESTART_DELAY_SECONDS:g}s so viam-server restarts "
+        f"the module with a new context. Check `dmesg | grep -i xid` on the "
+        f"machine for the driver's report.\n{trace}"
+    )
+    LOGGER.error(message)
+    # viam-server also captures stderr, which still works if log forwarding does not.
+    print(message, file=sys.stderr, flush=True)
+
+    timer = threading.Timer(RESTART_DELAY_SECONDS, _exit_process)
+    timer.daemon = True
+    timer.start()
+
+
+@contextmanager
+def accelerator_guard() -> Iterator[None]:
+    """Serialize a block of SAM3 work across every resource in this process.
+
+    The block must include reading results back to the CPU. CUDA reports kernel
+    faults asynchronously, so one usually surfaces at `.cpu()` rather than at
+    the forward pass that caused it.
+    """
+    with ACCELERATOR_LOCK:
+        try:
+            yield
+        except Exception as err:
+            if is_fatal_accelerator_error(err):
+                request_module_restart(err)
+            raise

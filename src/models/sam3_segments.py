@@ -42,6 +42,7 @@ from viam.rpc.dial import DialOptions
 from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
+from models.accelerator import accelerator_guard
 from models.boxes import RawDetection, detections_from_processor_state
 from models.common import (
     SAM3_MODEL_ID,
@@ -279,23 +280,26 @@ class Sam3Segments(Vision, EasyResource):
     def _sam3_text_prompt(self, color_np: np.ndarray) -> Tuple[List[RawDetection], List[np.ndarray]]:
         """Run SAM3 text prompt. Returns (detections, binary masks aligned 1:1)."""
         pil = numpy_to_pil(color_np)
-        with self._lock:
+        arr = None
+        with self._lock, accelerator_guard():
             with sam3_amp_context(self._device):
                 state = self._processor.set_image(pil)
                 state = self._processor.set_text_prompt(self._label, state)
 
-        dets = detections_from_processor_state(
-            state, self._label, min_score=self._confidence_threshold
-        )
-        masks_t = state.get("masks")
-        masks: List[np.ndarray] = []
-        if masks_t is not None:
-            import torch
+            dets = detections_from_processor_state(
+                state, self._label, min_score=self._confidence_threshold
+            )
+            masks_t = state.get("masks")
+            if masks_t is not None:
+                import torch
 
-            if isinstance(masks_t, torch.Tensor):
-                arr = masks_t.detach().float().cpu().numpy()
-            else:
-                arr = np.asarray(masks_t)
+                if isinstance(masks_t, torch.Tensor):
+                    arr = masks_t.detach().float().cpu().numpy()
+                else:
+                    arr = np.asarray(masks_t)
+
+        masks: List[np.ndarray] = []
+        if arr is not None:
             if arr.ndim == 2:
                 arr = arr[None, ...]
             for i in range(len(dets)):

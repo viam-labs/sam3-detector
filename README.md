@@ -126,6 +126,35 @@ A GPU can only be used if the bundled PyTorch was built for it — a CPU-only wh
 will never use a GPU no matter what hardware is present. The published
 `linux/amd64` build therefore ships CUDA-enabled PyTorch.
 
+## GPU memory and fault recovery
+
+Every resource in the module process uses the same copy of the SAM3 weights.
+Configuring a left and a right `sam3-segments` service loads the image model
+once, not twice; each service keeps its own label and confidence threshold.
+The `sam3` model's video predictor is shared the same way. Inference is
+serialized across resources.
+
+Some CUDA errors leave the process unable to use the GPU again, for example
+`CUDA error: unspecified launch failure` (the driver logs an Xid alongside it).
+Every later call would fail while the service still shows as ready. When the
+module sees one of these it logs the error with its traceback, returns the
+error to the caller, and exits about a second later. viam-server restarts the
+module and re-adds its services with a new CUDA context, so expect one failed
+call followed by a model reload.
+
+Out-of-memory errors and errors from an unsupported GPU do not trigger a
+restart, because a restart would not fix them.
+
+To investigate a fault:
+
+```bash
+sudo dmesg | grep -iE 'xid|nvrm'
+```
+
+Setting `CUDA_LAUNCH_BLOCKING=1` in the module's environment makes the
+traceback point at the kernel that faulted. Inference is slower with it on, so
+remove it afterwards.
+
 ## Local development
 
 ```bash

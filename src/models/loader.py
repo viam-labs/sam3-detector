@@ -3,15 +3,20 @@
 The upstream `Sam3VideoPredictor` always calls `.cuda()`, which breaks CPU/MPS
 fallback. We wrap `Sam3BasePredictor` and `build_sam3_video_model` so the same
 GPU detection path as sam2-detector (cuda / mps / cpu) works here.
+
+Weights are loaded once per process and shared by every resource. A machine
+with a left and a right segmenter would otherwise hold two identical copies of
+a multi-GB model on the same GPU.
 """
 
 from __future__ import annotations
 
 import inspect
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from viam.logging import getLogger
 
+from models.accelerator import accelerator_guard
 from models.common import (
     resolve_checkpoint_path,
     sam3_amp_context,
@@ -22,26 +27,51 @@ from models.common import (
 LOGGER = getLogger(__name__)
 
 
-def load_image_processor(device: str, confidence_threshold: float = 0.5):
-    """Build a Sam3Processor on `device` from the local sam3.pt checkpoint."""
-    from sam3.model.sam3_image_processor import Sam3Processor
-    from sam3.model_builder import build_sam3_image_model
+# Keyed by device. Never unloaded: the weights live as long as the process.
+_image_models: Dict[str, Any] = {}
+_video_predictors: Dict[str, "DeviceAwareSam3VideoPredictor"] = {}
 
-    checkpoint_path = resolve_checkpoint_path()
-    LOGGER.debug(f"Loading SAM3 image model (checkpoint={checkpoint_path}) on {device}")
-    try:
-        model = build_sam3_image_model(
-            checkpoint_path=checkpoint_path,
-            load_from_HF=False,
+
+def _shared_image_model(device: str):
+    """Return the SAM3 image model for `device`, loading it on first use."""
+    with accelerator_guard():
+        model = _image_models.get(device)
+        if model is not None:
+            LOGGER.debug(f"Reusing the SAM3 image model already loaded on {device}")
+            return model
+
+        from sam3.model_builder import build_sam3_image_model
+
+        checkpoint_path = resolve_checkpoint_path()
+        LOGGER.debug(f"Loading SAM3 image model (checkpoint={checkpoint_path}) on {device}")
+        try:
+            model = build_sam3_image_model(
+                checkpoint_path=checkpoint_path,
+                load_from_HF=False,
+                device=device,
+                eval_mode=True,
+                enable_segmentation=True,
+            )
+        except Exception as err:
+            raise wrap_checkpoint_error(err) from err
+        _image_models[device] = model
+        return model
+
+
+def load_image_processor(device: str, confidence_threshold: float = 0.5):
+    """Build a Sam3Processor on `device` around the shared SAM3 image model.
+
+    The processor is per resource because it holds that resource's confidence
+    threshold. Only the weights behind it are shared.
+    """
+    from sam3.model.sam3_image_processor import Sam3Processor
+
+    with accelerator_guard():
+        return Sam3Processor(
+            _shared_image_model(device),
             device=device,
-            eval_mode=True,
-            enable_segmentation=True,
+            confidence_threshold=confidence_threshold,
         )
-    except Exception as err:
-        raise wrap_checkpoint_error(err) from err
-    return Sam3Processor(
-        model, device=device, confidence_threshold=confidence_threshold
-    )
 
 
 class DeviceAwareSam3VideoPredictor:
@@ -137,13 +167,23 @@ class DeviceAwareSam3VideoPredictor:
 
 
 def load_video_predictor(device: str) -> Optional[Any]:
-    """Load the video predictor. Returns None on non-CUDA devices when the
-    official video I/O path would call `.cuda()` internally despite our
-    wrapper (some helpers still hardcode CUDA). We still try on cuda/mps/cpu
-    via DeviceAwareSam3VideoPredictor; callers should fall back to the image
-    processor if this raises.
+    """Return the video predictor for `device`, loading it on first use.
+
+    One predictor serves every resource: each propagation runs in its own
+    session, and `accelerator_guard` keeps sessions from interleaving.
+
+    The official video I/O path still calls `.cuda()` in places despite the
+    wrapper, so this can raise on mps/cpu; callers should fall back to the
+    image processor if it does. A failed load is not cached.
     """
-    return DeviceAwareSam3VideoPredictor(device=device)
+    with accelerator_guard():
+        predictor = _video_predictors.get(device)
+        if predictor is None:
+            predictor = DeviceAwareSam3VideoPredictor(device=device)
+            _video_predictors[device] = predictor
+        else:
+            LOGGER.debug(f"Reusing the SAM3 video model already loaded on {device}")
+        return predictor
 
 
 def video_predictor_supported(device: str) -> bool:
