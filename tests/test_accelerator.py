@@ -104,6 +104,10 @@ def test_every_error_nvidia_documents_as_needing_a_relaunch_is_fatal(message):
         RuntimeError("CUDA error: invalid device ordinal"),
         RuntimeError("CUDA error: uncorrectable ECC error encountered"),
         RuntimeError("CUDA error: unknown error"),
+        RuntimeError(
+            "CUDA unknown error - this may be due to an incorrectly set up environment, "
+            "e.g. changing env variable CUDA_VISIBLE_DEVICES after program start."
+        ),
         RuntimeError("mat1 and mat2 must have the same dtype, but got BFloat16 and Float"),
         ValueError("unspecified launch failure"),
     ],
@@ -137,6 +141,21 @@ def test_guard_leaves_recoverable_errors_alone(exits):
             raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
     assert not exits.done.wait(timeout=0.1)
     assert exits.calls == []
+
+
+def test_cpu_build_that_needs_cuda_raises_an_actionable_error(fake_sam3, monkeypatch):
+    import sam3.model_builder as builder_module
+
+    from models.common import AcceleratorRequiredError
+
+    def build_image_model(**kwargs):
+        raise RuntimeError("Found no NVIDIA driver on your system.")
+
+    monkeypatch.setattr(builder_module, "build_sam3_image_model", build_image_model)
+
+    with pytest.raises(AcceleratorRequiredError, match="cannot fall back to cpu"):
+        loader.load_image_processor("cpu")
+    assert loader._image_models == {}
 
 
 def test_two_resources_share_one_image_model(fake_sam3):

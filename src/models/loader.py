@@ -22,6 +22,7 @@ from models.common import (
     sam3_amp_context,
     select_device,
     wrap_checkpoint_error,
+    wrap_model_build_error,
 )
 
 LOGGER = getLogger(__name__)
@@ -53,7 +54,7 @@ def _shared_image_model(device: str):
                 enable_segmentation=True,
             )
         except Exception as err:
-            raise wrap_checkpoint_error(err) from err
+            raise wrap_model_build_error(err, device) from err
         _image_models[device] = model
         return model
 

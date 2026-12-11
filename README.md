@@ -145,6 +145,14 @@ call followed by a model reload.
 Out-of-memory errors and errors from an unsupported GPU do not trigger a
 restart, because a restart would not fix them.
 
+If the driver cannot initialize the GPU at all (for example a hung GPU, which
+the kernel log reports as `nvidia-modeset: ERROR: GPU:0: Error while waiting
+for GPU progress`), a restart does not help either. The services fail to build
+and the error names the driver's own message, such as `CUDA unknown error`.
+That state usually needs a reboot. The `sam3` package currently allocates on
+CUDA while building the model, so on a machine in this state the module cannot
+run on CPU instead.
+
 To investigate a fault:
 
 ```bash
