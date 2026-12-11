@@ -27,10 +27,10 @@ LOGGER = getLogger(__name__)
 
 ACCELERATOR_LOCK = threading.RLock()
 
-# Kernel faults after which the CUDA context stays broken for the life of the
-# process. Errors a restart cannot fix, such as out of memory or a GPU this
-# torch build does not support, are left out on purpose: exiting on those
-# would only loop.
+# cudaGetErrorString text for every cudaError that NVIDIA's runtime API reference
+# says needs the process "terminated and relaunched". Errors a restart cannot
+# fix (out of memory, a GPU this torch build does not support) are left out on
+# purpose: exiting on those would only loop.
 CONTEXT_LOST_MARKERS = (
     "unspecified launch failure",
     "illegal memory access",
@@ -38,9 +38,13 @@ CONTEXT_LOST_MARKERS = (
     "misaligned address",
     "hardware stack error",
     "invalid program counter",
+    "operation not supported on global/shared address space",
     "device-side assert",
-    "uncorrectable ecc",
     "launch timed out",
+    "tensor memory not completely freed",
+    "invalid access of peer gpu memory",
+    "mps client has been terminated",
+    "error has occured in external entity",
 )
 
 RESTART_EXIT_CODE = 1

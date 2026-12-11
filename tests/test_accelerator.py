@@ -76,13 +76,23 @@ def test_torch_accelerator_error_is_fatal():
 @pytest.mark.parametrize(
     "message",
     [
-        "CUDA error: an illegal memory access was encountered",
-        "CUDA error: device-side assert triggered",
-        "CUDA error: uncorrectable ECC error encountered",
+        "an illegal memory access was encountered",
+        "the launch timed out and was terminated",
+        "device-side assert triggered",
+        "hardware stack error",
+        "an illegal instruction was encountered",
+        "misaligned address",
+        "operation not supported on global/shared address space",
+        "invalid program counter",
+        "tensor memory not completely freed",
+        "Invalid access of peer GPU memory over nvlink or a hardware error",
+        "the MPS client has been terminated by the server",
+        "an async error has occured in external entity outside of CUDA",
     ],
 )
-def test_other_context_losing_errors_are_fatal(message):
-    assert accelerator.is_fatal_accelerator_error(RuntimeError(message))
+def test_every_error_nvidia_documents_as_needing_a_relaunch_is_fatal(message):
+    """Strings are cudaGetErrorString output from libcudart."""
+    assert accelerator.is_fatal_accelerator_error(RuntimeError(f"CUDA error: {message}"))
 
 
 @pytest.mark.parametrize(
@@ -91,6 +101,9 @@ def test_other_context_losing_errors_are_fatal(message):
         RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB"),
         RuntimeError("CUDA error: out of memory"),
         RuntimeError("CUDA error: no kernel image is available for execution on the device"),
+        RuntimeError("CUDA error: invalid device ordinal"),
+        RuntimeError("CUDA error: uncorrectable ECC error encountered"),
+        RuntimeError("CUDA error: unknown error"),
         RuntimeError("mat1 and mat2 must have the same dtype, but got BFloat16 and Float"),
         ValueError("unspecified launch failure"),
     ],
