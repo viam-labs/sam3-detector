@@ -22,11 +22,14 @@ _LOCK = threading.Lock()
 @functools.cache
 def get_client(device: str):
     """One in-process osam runtime per device, shared by both services."""
+    import onnxruntime
     import osam
     from loguru import logger
 
-    # osam logs per-frame DEBUG lines to stderr, which viam-server forwards.
+    # osam logs per-frame DEBUG lines and onnxruntime logs graph-optimizer
+    # warnings at load; viam-server forwards stderr at error level.
     logger.disable("osam")
+    onnxruntime.set_default_logger_severity(3)
     client = osam.Client(device=device, in_process=True, auto_pull=False)
     try:
         client.load(MODEL, keep_alive=-1)

@@ -122,6 +122,9 @@ def _install_fakes(monkeypatch, load_exc):
     monkeypatch.setitem(sys.modules, "osam", osam)
     monkeypatch.setitem(sys.modules, "osam.types", osam.types)
     monkeypatch.setitem(sys.modules, "loguru", loguru)
+    ort = types.ModuleType("onnxruntime")
+    ort.set_default_logger_severity = lambda level: disabled.append(("ort", level))
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
     get_client.cache_clear()
     return get_client, disabled
 
@@ -161,4 +164,6 @@ def test_get_client_success_quiets_osam_logs(monkeypatch):
     finally:
         get_client.cache_clear()
     assert client is not None
-    assert disabled == ["osam"]
+    # osam DEBUG lines and onnxruntime graph-optimizer warnings both reach
+    # viam-server's stderr, which logs them at error level.
+    assert disabled == ["osam", ("ort", 3)]

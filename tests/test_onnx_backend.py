@@ -67,3 +67,5 @@ def test_runtime_info_onnx(monkeypatch, fake_ort):
     assert info["onnxruntime_version"] == "0.0-test"
     assert info["providers"] == "CPUExecutionProvider"
     assert "osam_version" in info
+    # Status merges runtime_info() last, so this replaces "facebook/sam3".
+    assert info["model_name"] == "osam:sam3"

@@ -134,6 +134,7 @@ def runtime_info() -> Dict[str, str]:
         osam_version = "not installed"
     return {
         "backend": "onnx",
+        "model_name": "osam:sam3",
         "onnxruntime_version": onnxruntime.__version__,
         "providers": ",".join(onnxruntime.get_available_providers()),
         "osam_version": osam_version,
