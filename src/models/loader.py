@@ -24,7 +24,7 @@ LOGGER = getLogger(__name__)
 
 
 def load_image_processor(device: str, confidence_threshold: float = 0.5):
-    """Build a Sam3Processor on `device` from the local sam3.pt checkpoint."""
+    """Build a Sam3Processor on `device` from the local sam3.pt checkpoint, or an OsamProcessor (ONNX Runtime via osam) when SAM3_BACKEND=onnx."""
     if backend() == "onnx":
         from models.onnx_processor import OsamProcessor, get_client
 
