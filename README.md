@@ -106,6 +106,20 @@ cd ~/viam/sam3-detector
 PYTHONPATH=src python -m pytest tests -q
 ```
 
+## ONNX backend (no Hugging Face token, no PyTorch) — experimental
+
+Set the module environment variable `SAM3_BACKEND=onnx` (CONFIGURE → module →
+Environment). `first_run.sh` then installs [osam](https://github.com/wkentaro/osam)
+with ONNX Runtime instead of PyTorch and pulls community ONNX exports of SAM3
+(fp16 on NVIDIA, fp32 on CPU) — no `HF_TOKEN` required.
+
+- GPU: linux/amd64 with an NVIDIA driver (CUDA via `onnxruntime-gpu`). Everything else runs on CPU.
+- Both models work (text-prompt detections and masks). The CUDA video-tracking path is not available; `sam3` runs per frame.
+- Switching an existing install: delete `.first_run_succeeded` next to the module so first-run runs again.
+- `do_command({"command": "status"})` reports `backend`, `onnxruntime_version` and `providers`.
+
+The weights are a third-party export of Meta's SAM3 (SAM License). Treat this as a prototype.
+
 ## Device selection
 
 Both models auto-detect the best available device at startup:
