@@ -113,7 +113,8 @@ Environment). `first_run.sh` then installs [osam](https://github.com/wkentaro/os
 with ONNX Runtime instead of PyTorch and pulls community ONNX exports of SAM3
 (fp16 on NVIDIA, fp32 on CPU) — no `HF_TOKEN` required.
 
-- GPU: linux/amd64 with an NVIDIA driver (CUDA via `onnxruntime-gpu`). Everything else runs on CPU.
+- GPU: linux/amd64 with an NVIDIA driver, and NVIDIA Jetson (detected by `/etc/nv_tegra_release`), both via `onnxruntime-gpu` (CUDA 13, driver >= 580). Everything else runs on CPU.
+  Validated on an L4 and on a Jetson Thor (JetPack 7): about 0.1 s per frame after a one-time warm-up of a few seconds. On the Thor's CPU, a single frame takes minutes.
 - Both models work (text-prompt detections and masks). The CUDA video-tracking path is not available; `sam3` runs per frame.
 - Switching an existing install: delete `.first_run_succeeded` next to the module so first-run runs again.
 - `do_command({"command": "status"})` reports `backend`, `onnxruntime_version` and `providers`.

@@ -68,7 +68,16 @@ fi
 SAM3_BACKEND_NORM="$(printf '%s' "${SAM3_BACKEND:-torch}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 if [ "$SAM3_BACKEND_NORM" = "onnx" ]; then
     echo "Installing ONNX backend dependencies (osam + onnxruntime)..."
-    uv pip install -r requirements-onnx.txt
+    ONNX_OVERRIDES=""
+    # Environment markers cannot tell a Jetson from other aarch64 boards, so
+    # swap in the CUDA 13 build here (PyPI's aarch64 wheel has Thor kernels).
+    if [ "$(uname -m)" = "aarch64" ] && [ -f /etc/nv_tegra_release ]; then
+        echo "Jetson detected: installing onnxruntime-gpu (CUDA 13)"
+        ONNX_OVERRIDES="$(mktemp)"
+        printf '%s\n' 'osam[gpu]>=0.12.2,<0.13' 'onnxruntime-gpu[cuda,cudnn]==1.32.0' > "$ONNX_OVERRIDES"
+    fi
+    uv pip install -r requirements-onnx.txt ${ONNX_OVERRIDES:+--override "$ONNX_OVERRIDES"}
+    [ -n "$ONNX_OVERRIDES" ] && rm -f "$ONNX_OVERRIDES"
     .venv/bin/python -c "import onnxruntime as o; print(f'onnxruntime {o.__version__} providers={o.get_available_providers()}')"
     cat > start <<'EOF2'
 #!/bin/sh

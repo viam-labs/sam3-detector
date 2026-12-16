@@ -8,6 +8,7 @@ the ONNX backend needs. No torch or sam3 imports.
 from __future__ import annotations
 
 import functools
+import os
 import threading
 
 import numpy as np
@@ -30,6 +31,7 @@ def get_client(device: str):
     # warnings at load; viam-server forwards stderr at error level.
     logger.disable("osam")
     onnxruntime.set_default_logger_severity(3)
+    _match_threads_to_cpu_affinity(onnxruntime)
     client = osam.Client(device=device, in_process=True, auto_pull=False)
     try:
         client.load(MODEL, keep_alive=-1)
@@ -46,6 +48,35 @@ def get_client(device: str):
             f"LD_LIBRARY_PATH for viam-server, and that /dev/nvidiactl exists."
         ) from err
     return client
+
+
+def _match_threads_to_cpu_affinity(onnxruntime) -> None:
+    """Size onnxruntime's thread pools to the CPUs this process may use.
+
+    By default onnxruntime starts a thread per host CPU and pins each to a core.
+    In a cpuset smaller than the host (viam-server on a Jetson Thor gets 3 of
+    14 cores) every pin fails with a pthread_setaffinity_np error, logged at
+    error level. An explicit thread count skips the pinning. osam builds its
+    own SessionOptions, so set the count on every session it creates.
+    """
+    if not hasattr(os, "sched_getaffinity"):  # macOS
+        return
+    threads = len(os.sched_getaffinity(0))
+    base = onnxruntime.InferenceSession
+    if threads >= (os.cpu_count() or threads) or hasattr(base, "_sam3_threads"):
+        return
+
+    class InferenceSession(base):
+        _sam3_threads = threads
+
+        def __init__(self, path_or_bytes, sess_options=None, *args, **kwargs):
+            if sess_options is None:
+                sess_options = onnxruntime.SessionOptions()
+            if sess_options.intra_op_num_threads == 0:
+                sess_options.intra_op_num_threads = threads
+            super().__init__(path_or_bytes, sess_options, *args, **kwargs)
+
+    onnxruntime.InferenceSession = InferenceSession
 
 
 class OsamProcessor:

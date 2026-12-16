@@ -124,6 +124,16 @@ def _install_fakes(monkeypatch, load_exc):
     monkeypatch.setitem(sys.modules, "loguru", loguru)
     ort = types.ModuleType("onnxruntime")
     ort.set_default_logger_severity = lambda level: disabled.append(("ort", level))
+
+    class SessionOptions:
+        intra_op_num_threads = 0
+
+    class InferenceSession:
+        def __init__(self, path_or_bytes, sess_options=None, providers=None):
+            self.options, self.providers = sess_options, providers
+
+    ort.SessionOptions = SessionOptions
+    ort.InferenceSession = InferenceSession
     monkeypatch.setitem(sys.modules, "onnxruntime", ort)
     get_client.cache_clear()
     return get_client, disabled
@@ -167,3 +177,34 @@ def test_get_client_success_quiets_osam_logs(monkeypatch):
     # osam DEBUG lines and onnxruntime graph-optimizer warnings both reach
     # viam-server's stderr, which logs them at error level.
     assert disabled == ["osam", ("ort", 3)]
+
+
+def _client_with_cpus(monkeypatch, allowed, host):
+    import os
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(allowed)), raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: host)
+    get_client, _ = _install_fakes(monkeypatch, None)
+    try:
+        get_client("cuda")
+    finally:
+        get_client.cache_clear()
+    import sys
+
+    return sys.modules["onnxruntime"]
+
+
+def test_threads_match_cpuset_smaller_than_host(monkeypatch):
+    ort = _client_with_cpus(monkeypatch, allowed=3, host=14)
+    # osam passes its own options; the NMS session passes none.
+    assert ort.InferenceSession("m", ort.SessionOptions(), providers=["x"]).options.intra_op_num_threads == 3
+    assert ort.InferenceSession("nms").options.intra_op_num_threads == 3
+    explicit = ort.SessionOptions()
+    explicit.intra_op_num_threads = 1
+    assert ort.InferenceSession("m", explicit).options.intra_op_num_threads == 1
+    assert ort.InferenceSession("m", providers=["x"]).providers == ["x"]
+
+
+def test_threads_left_alone_when_all_cpus_allowed(monkeypatch):
+    ort = _client_with_cpus(monkeypatch, allowed=14, host=14)
+    assert ort.InferenceSession("m").options is None
