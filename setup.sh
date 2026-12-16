@@ -64,6 +64,21 @@ if [ ! -d .venv ]; then
     uv venv --python "$PYTHON_VERSION"
 fi
 
+# SAM3_BACKEND=onnx: ONNX Runtime via osam. No torch, no sam3, no HF token.
+SAM3_BACKEND_NORM="$(printf '%s' "${SAM3_BACKEND:-torch}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+if [ "$SAM3_BACKEND_NORM" = "onnx" ]; then
+    echo "Installing ONNX backend dependencies (osam + onnxruntime)..."
+    uv pip install -r requirements-onnx.txt
+    .venv/bin/python -c "import onnxruntime as o; print(f'onnxruntime {o.__version__} providers={o.get_available_providers()}')"
+    cat > start <<'EOF2'
+#!/bin/sh
+exec "$(cd "$(dirname "$0")" && pwd)/run.sh" "$@"
+EOF2
+    chmod +x start
+    echo "Setup complete (backend: onnx)"
+    exit 0
+fi
+
 # Install PyTorch FIRST with the correct platform index. The index URL decides
 # whether the wheel has GPU kernels at all — a CPU wheel can never use a GPU,
 # no matter what the host hardware is.
