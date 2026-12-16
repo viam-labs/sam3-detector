@@ -39,7 +39,7 @@ def run(annotations, threshold=0.5):
 
 def test_boxes_scores_and_full_frame_masks():
     _, _, state = run([ann(2, 3, 5, 6, 0.9)])
-    np.testing.assert_array_equal(state["boxes"], [[2, 3, 5, 6]])
+    np.testing.assert_array_equal(state["boxes"], [[2, 3, 6, 7]])
     np.testing.assert_allclose(state["scores"], [0.9])
     assert state["masks"].shape == (1, H, W)
     assert state["masks"].dtype == bool
@@ -80,6 +80,12 @@ def test_forwards_prompt_threshold_and_keep_alive():
 def test_state_feeds_existing_detection_parser():
     _, _, state = run([ann(2, 3, 5, 6, 0.9)])
     (det,) = detections_from_processor_state(state, "cup", min_score=0.5)
-    assert (det.x_min, det.y_min, det.x_max, det.y_max) == (2, 3, 5, 6)
+    assert (det.x_min, det.y_min, det.x_max, det.y_max) == (2, 3, 6, 7)
     assert det.class_name == "cup"
     assert abs(det.confidence - 0.9) < 1e-6
+
+
+def test_one_pixel_wide_object_is_kept():
+    _, _, state = run([ann(4, 2, 4, 5, 0.9)])
+    (det,) = detections_from_processor_state(state, "cup", min_score=0.5)
+    assert (det.x_min, det.x_max) == (4, 5)

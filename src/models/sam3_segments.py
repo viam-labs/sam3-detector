@@ -42,13 +42,13 @@ from viam.rpc.dial import DialOptions
 from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
-from models.boxes import RawDetection, detections_from_processor_state
+from models.boxes import RawDetection, as_numpy, detections_from_processor_state
 from models.common import (
     SAM3_MODEL_ID,
     numpy_to_pil,
     sam3_amp_context,
     select_device,
-    torch_build_info,
+    runtime_info,
     viam_image_to_numpy,
 )
 from models.loader import load_image_processor
@@ -290,12 +290,8 @@ class Sam3Segments(Vision, EasyResource):
         masks_t = state.get("masks")
         masks: List[np.ndarray] = []
         if masks_t is not None:
-            import torch
-
-            if isinstance(masks_t, torch.Tensor):
-                arr = masks_t.detach().float().cpu().numpy()
-            else:
-                arr = np.asarray(masks_t)
+            # as_numpy handles torch tensors (incl. bf16) and plain arrays alike.
+            arr = as_numpy(masks_t)
             if arr.ndim == 2:
                 arr = arr[None, ...]
             for i in range(len(dets)):
@@ -633,7 +629,7 @@ class Sam3Segments(Vision, EasyResource):
                 "device": self._device,
                 "depth_threshold_mm": float(self._depth_threshold_mm),
                 "min_points": float(self._min_points),
-                **torch_build_info(),
+                **runtime_info(),
             }
         return {"error": f"unknown command: {cmd}"}
 

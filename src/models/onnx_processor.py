@@ -66,7 +66,8 @@ class OsamProcessor:
             if a.mask is not None:
                 # osam crops each mask to its inclusive bounding box.
                 full[bb.ymin : bb.ymax + 1, bb.xmin : bb.xmax + 1] = np.asarray(a.mask, dtype=bool)
-            boxes.append([bb.xmin, bb.ymin, bb.xmax, bb.ymax])
+            # continuous xyxy like Sam3Processor: right/bottom edge = last pixel + 1
+            boxes.append([bb.xmin, bb.ymin, bb.xmax + 1, bb.ymax + 1])
             scores.append(a.score if a.score is not None else 1.0)
             masks.append(full)
         return {

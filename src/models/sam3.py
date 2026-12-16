@@ -41,7 +41,7 @@ from models.common import (
     numpy_to_pil,
     sam3_amp_context,
     select_device,
-    torch_build_info,
+    runtime_info,
     viam_image_to_numpy,
 )
 from models.loader import load_image_processor, load_video_predictor, video_predictor_supported
@@ -525,7 +525,7 @@ class Sam3(Vision, EasyResource):
                 "confidence_threshold": float(self._confidence_threshold),
                 "use_video": self._use_video,
                 "propagation_interval": float(self._propagation_interval),
-                **torch_build_info(),
+                **runtime_info(),
             }
 
         return {"error": f"unknown command: {cmd}"}
