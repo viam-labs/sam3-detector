@@ -1,0 +1,85 @@
+"""OsamProcessor: osam annotations → the Sam3Processor state dict."""
+
+from types import SimpleNamespace as NS
+
+import numpy as np
+from PIL import Image
+
+from models.boxes import detections_from_processor_state
+from models.onnx_processor import OsamProcessor
+
+W, H = 12, 10
+
+
+class FakeClient:
+    def __init__(self, annotations):
+        self.annotations = annotations
+        self.calls = []
+
+    def segment(self, model, image, **kwargs):
+        self.calls.append((model, image.shape, kwargs))
+        return self.annotations
+
+
+def ann(xmin, ymin, xmax, ymax, score):
+    """osam masks are cropped to the inclusive bounding box."""
+    return NS(
+        bounding_box=NS(xmin=xmin, ymin=ymin, xmax=xmax, ymax=ymax),
+        score=score,
+        mask=np.ones((ymax - ymin + 1, xmax - xmin + 1), dtype=bool),
+    )
+
+
+def run(annotations, threshold=0.5):
+    client = FakeClient(annotations)
+    proc = OsamProcessor(client, confidence_threshold=threshold)
+    state = proc.set_text_prompt("cup", proc.set_image(Image.new("RGB", (W, H))))
+    return client, proc, state
+
+
+def test_boxes_scores_and_full_frame_masks():
+    _, _, state = run([ann(2, 3, 5, 6, 0.9)])
+    np.testing.assert_array_equal(state["boxes"], [[2, 3, 5, 6]])
+    np.testing.assert_allclose(state["scores"], [0.9])
+    assert state["masks"].shape == (1, H, W)
+    assert state["masks"].dtype == bool
+    assert state["masks"][0, 3:7, 2:6].all()
+    assert state["masks"].sum() == 16
+
+
+def test_box_touching_right_bottom_edges():
+    _, _, state = run([ann(8, 7, W - 1, H - 1, 0.8)])
+    assert state["masks"][0, H - 1, W - 1]
+    assert state["masks"].sum() == 4 * 3
+
+
+def test_empty_result_shapes():
+    _, _, state = run([])
+    assert state["boxes"].shape == (0, 4)
+    assert state["scores"].shape == (0,)
+    assert state["masks"].shape == (0, H, W)
+
+
+def test_skips_annotation_without_box():
+    _, _, state = run([NS(bounding_box=None, score=0.9, mask=None)])
+    assert state["boxes"].shape == (0, 4)
+
+
+def test_forwards_prompt_threshold_and_keep_alive():
+    client, proc, _ = run([], threshold=0.5)
+    model, shape, kwargs = client.calls[0]
+    assert model == "sam3"
+    assert shape == (H, W, 3)
+    assert kwargs == {"texts": ["cup"], "score_threshold": 0.5, "keep_alive": -1}
+
+    proc.confidence_threshold = 0.8
+    proc.set_text_prompt("cup", proc.set_image(Image.new("RGB", (W, H))))
+    assert client.calls[1][2]["score_threshold"] == 0.8
+
+
+def test_state_feeds_existing_detection_parser():
+    _, _, state = run([ann(2, 3, 5, 6, 0.9)])
+    (det,) = detections_from_processor_state(state, "cup", min_score=0.5)
+    assert (det.x_min, det.y_min, det.x_max, det.y_max) == (2, 3, 5, 6)
+    assert det.class_name == "cup"
+    assert abs(det.confidence - 0.9) < 1e-6
