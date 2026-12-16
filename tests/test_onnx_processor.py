@@ -89,3 +89,76 @@ def test_one_pixel_wide_object_is_kept():
     _, _, state = run([ann(4, 2, 4, 5, 0.9)])
     (det,) = detections_from_processor_state(state, "cup", min_score=0.5)
     assert (det.x_min, det.x_max) == (4, 5)
+
+
+# --- get_client: error classification and log quieting ---------------------
+
+
+def _install_fakes(monkeypatch, load_exc):
+    import sys
+    import types
+
+    from models.onnx_processor import get_client
+
+    class NotPulledError(Exception):
+        pass
+
+    disabled = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def load(self, model, **kwargs):
+            if load_exc is not None:
+                raise (NotPulledError("not pulled") if load_exc == "notpulled" else load_exc)
+
+    osam = types.ModuleType("osam")
+    osam.Client = Client
+    osam.types = types.ModuleType("osam.types")
+    osam.types.NotPulledError = NotPulledError
+    loguru = types.ModuleType("loguru")
+    loguru.logger = types.SimpleNamespace(disable=disabled.append)
+    monkeypatch.setitem(sys.modules, "osam", osam)
+    monkeypatch.setitem(sys.modules, "osam.types", osam.types)
+    monkeypatch.setitem(sys.modules, "loguru", loguru)
+    get_client.cache_clear()
+    return get_client, disabled
+
+
+def test_get_client_not_pulled_points_at_first_run(monkeypatch):
+    import pytest
+
+    get_client, _ = _install_fakes(monkeypatch, "notpulled")
+    try:
+        with pytest.raises(RuntimeError) as ei:
+            get_client("cpu")
+    finally:
+        get_client.cache_clear()
+    assert "osam pull sam3 --device cpu" in str(ei.value)
+    assert ".first_run_succeeded" in str(ei.value)
+
+
+def test_get_client_other_failure_points_at_cuda(monkeypatch):
+    import pytest
+
+    get_client, _ = _install_fakes(monkeypatch, RuntimeError("CUDAExecutionProvider failed"))
+    try:
+        with pytest.raises(RuntimeError) as ei:
+            get_client("cuda")
+    finally:
+        get_client.cache_clear()
+    msg = str(ei.value)
+    assert "CUDAExecutionProvider failed" in msg
+    assert "LD_LIBRARY_PATH" in msg and "driver" in msg
+    assert ".first_run_succeeded" not in msg
+
+
+def test_get_client_success_quiets_osam_logs(monkeypatch):
+    get_client, disabled = _install_fakes(monkeypatch, None)
+    try:
+        client = get_client("cpu")
+    finally:
+        get_client.cache_clear()
+    assert client is not None
+    assert disabled == ["osam"]

@@ -23,15 +23,24 @@ _LOCK = threading.Lock()
 def get_client(device: str):
     """One in-process osam runtime per device, shared by both services."""
     import osam
+    from loguru import logger
 
+    # osam logs per-frame DEBUG lines to stderr, which viam-server forwards.
+    logger.disable("osam")
     client = osam.Client(device=device, in_process=True, auto_pull=False)
     try:
         client.load(MODEL, keep_alive=-1)
-    except Exception as err:
+    except osam.types.NotPulledError as err:
         raise RuntimeError(
             f"osam could not load {MODEL!r} on {device}: {err}. Weights are pulled "
             f"by first_run.sh (`osam pull {MODEL} --device {device}`); delete "
             f".first_run_succeeded next to the module so it runs again."
+        ) from err
+    except Exception as err:
+        raise RuntimeError(
+            f"osam could not load {MODEL!r} on {device}: {err}. If device is cuda, "
+            f"check the NVIDIA driver (>= 580 for CUDA 13), that libcuda.so.1 is on "
+            f"LD_LIBRARY_PATH for viam-server, and that /dev/nvidiactl exists."
         ) from err
     return client
 
