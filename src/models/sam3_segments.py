@@ -46,10 +46,12 @@ from models.boxes import RawDetection, as_numpy, detections_from_processor_state
 from models.common import (
     SAM3_MODEL_ID,
     numpy_to_pil,
+    run_inference,
     sam3_amp_context,
     select_device,
     runtime_info,
     viam_image_to_numpy,
+    warm_up_inference,
 )
 from models.loader import load_image_processor
 from spatialmath import transform_points_with_pose
@@ -176,6 +178,10 @@ class Sam3Segments(Vision, EasyResource):
             instance._device, confidence_threshold=instance._confidence_threshold
         )
         LOGGER.info("SAM3 ImageProcessor loaded")
+        warm_up_inference(
+            lambda: instance._sam3_text_prompt(np.zeros((480, 640, 3), dtype=np.uint8)),
+            "the SAM3 image model",
+        )
         instance._robot_client = None
         return instance
 
@@ -448,9 +454,12 @@ class Sam3Segments(Vision, EasyResource):
             return points_mm, self._camera_name
 
     async def _prompt_image(self, image: ViamImage) -> Tuple[List[RawDetection], List[np.ndarray]]:
-        color_np = viam_image_to_numpy(image)
-        dets, masks = self._sam3_text_prompt(color_np)
+        dets, masks = await run_inference(self._decode_and_prompt, image)
         return await self._maybe_filter_with_upstream(image, dets, masks)
+
+    def _decode_and_prompt(self, image: ViamImage) -> Tuple[List[RawDetection], List[np.ndarray]]:
+        """Runs on the inference thread."""
+        return self._sam3_text_prompt(viam_image_to_numpy(image))
 
     async def get_object_point_clouds(
         self,
@@ -602,6 +611,10 @@ class Sam3Segments(Vision, EasyResource):
             self._robot_client = None
         LOGGER.info("Sam3Segments shut down")
 
+    def _set_label(self, label: str) -> None:
+        with self._lock:
+            self._label = label
+
     async def do_command(
         self,
         command: Mapping[str, ValueTypes],
@@ -614,8 +627,7 @@ class Sam3Segments(Vision, EasyResource):
             label = str(command.get("label", "")).strip()
             if not label:
                 return {"error": "label is required, e.g. 'stemless wine glass'"}
-            with self._lock:
-                self._label = label
+            await run_inference(self._set_label, label)
             LOGGER.info(f"Text prompt set to {label!r}")
             return {"status": f"label set to {label!r}"}
         if cmd == "status":
