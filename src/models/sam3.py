@@ -39,10 +39,12 @@ from models.boxes import RawDetection, detections_from_processor_state, detectio
 from models.common import (
     SAM3_MODEL_ID,
     numpy_to_pil,
+    run_inference,
     sam3_amp_context,
     select_device,
     runtime_info,
     viam_image_to_numpy,
+    warm_up_inference,
 )
 from models.loader import load_image_processor, load_video_predictor, video_predictor_supported
 
@@ -127,6 +129,9 @@ class Sam3(Vision, EasyResource):
                 f"SAM3 per-frame image detector loaded on {instance._device} "
                 f"(video tracking requires CUDA)"
             )
+        # After both models load, so warm-up GPU work does not overlap the
+        # video predictor load.
+        warm_up_inference(instance._warm_up, "the SAM3 image model")
         return instance
 
     def reconfigure(
@@ -220,10 +225,6 @@ class Sam3(Vision, EasyResource):
                 "Must provide both initial_point_x and initial_point_y, or neither"
             )
         return [attrs["camera_name"].string_value], []
-
-    async def _get_camera_image(self) -> np.ndarray:
-        images, _ = await self._camera.get_images()
-        return viam_image_to_numpy(images[0])
 
     def _save_frame(self, image_np: np.ndarray) -> int:
         local_idx = self._frame_count - self._window_start
@@ -360,6 +361,14 @@ class Sam3(Vision, EasyResource):
         extra: Optional[Mapping[str, ValueTypes]] = None,
         timeout: Optional[float] = None,
     ) -> List[Detection]:
+        return await run_inference(self._detect_image, image)
+
+    def _warm_up(self) -> None:
+        with self._lock:
+            self._run_image_on_array(np.zeros((480, 640, 3), dtype=np.uint8))
+
+    def _detect_image(self, image: ViamImage) -> List[Detection]:
+        """Decode and detect; runs on the inference thread."""
         image_np = viam_image_to_numpy(image)
         with self._lock:
             return self._detect_frame(image_np)
@@ -371,9 +380,8 @@ class Sam3(Vision, EasyResource):
         extra: Optional[Mapping[str, ValueTypes]] = None,
         timeout: Optional[float] = None,
     ) -> List[Detection]:
-        image_np = await self._get_camera_image()
-        with self._lock:
-            return self._detect_frame(image_np)
+        images, _ = await self._camera.get_images()
+        return await run_inference(self._detect_image, images[0])
 
     async def capture_all_from_camera(
         self,
@@ -447,6 +455,10 @@ class Sam3(Vision, EasyResource):
         )
 
     async def close(self):
+        # After any in-flight detection, which may be writing frames here.
+        await run_inference(self._remove_frame_dir)
+
+    def _remove_frame_dir(self) -> None:
         if self._frame_dir and os.path.isdir(self._frame_dir):
             shutil.rmtree(self._frame_dir, ignore_errors=True)
             LOGGER.debug(f"Cleaned up frame directory: {self._frame_dir}")
@@ -459,6 +471,13 @@ class Sam3(Vision, EasyResource):
         timeout: Optional[float] = None,
         **kwargs,
     ) -> Mapping[str, ValueTypes]:
+        if command.get("command", "") == "status":
+            return self._status()
+        # Queue behind in-flight inference on the worker instead of blocking
+        # the event loop on self._lock.
+        return await run_inference(self._do_command_sync, command)
+
+    def _do_command_sync(self, command: Mapping[str, ValueTypes]) -> Mapping[str, ValueTypes]:
         cmd = command.get("command", "")
 
         if cmd == "set_label":
@@ -513,19 +532,21 @@ class Sam3(Vision, EasyResource):
                 self._last_detections = []
             return {"status": "reset complete"}
 
-        if cmd == "status":
-            return {
-                "total_frames_received": float(self._frame_count),
-                "window_size": float(self._frame_count - self._window_start),
-                "max_frames": float(self._max_frames),
-                "detections_cached": float(sum(len(v) for v in self._detections.values())),
-                "device": self._device,
-                "model_name": SAM3_MODEL_ID,
-                "label": self._label,
-                "confidence_threshold": float(self._confidence_threshold),
-                "use_video": self._use_video,
-                "propagation_interval": float(self._propagation_interval),
-                **runtime_info(),
-            }
-
         return {"error": f"unknown command: {cmd}"}
+
+    def _status(self) -> Mapping[str, ValueTypes]:
+        return {
+            "total_frames_received": float(self._frame_count),
+            "window_size": float(self._frame_count - self._window_start),
+            "max_frames": float(self._max_frames),
+            # list() copies the values in one step under the GIL: the worker may be
+            # adding frames while status answers on the loop thread.
+            "detections_cached": float(sum(len(v) for v in list(self._detections.values()))),
+            "device": self._device,
+            "model_name": SAM3_MODEL_ID,
+            "label": self._label,
+            "confidence_threshold": float(self._confidence_threshold),
+            "use_video": self._use_video,
+            "propagation_interval": float(self._propagation_interval),
+            **runtime_info(),
+        }

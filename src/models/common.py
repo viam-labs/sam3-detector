@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import sys
-from typing import Dict, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Dict, Optional, TypeVar
 
 import numpy as np
 from PIL import Image as PILImage
@@ -15,6 +17,40 @@ from viam.media.video import ViamImage
 from models.boxes import mask_to_bbox  # noqa: F401  — re-exported
 
 LOGGER = getLogger(__name__)
+
+T = TypeVar("T")
+
+# One worker for all model work in the module process, shared by both services:
+# - the event loop stays free (other RPCs, status, the other service) while a
+#   frame is inferred;
+# - calls reuse one warm thread. CUDA runtimes keep per-thread state (cuBLAS /
+#   cuDNN handles, streams), so a rotating pool thread would pay that setup and
+#   memory again;
+# - calls queue instead of running models concurrently on one GPU.
+_INFERENCE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sam3-inference")
+
+
+async def run_inference(fn: Callable[..., T], *args) -> T:
+    """Run fn(*args) on the module's inference thread."""
+    return await asyncio.get_running_loop().run_in_executor(_INFERENCE_EXECUTOR, fn, *args)
+
+
+def warm_up_inference(fn: Callable[[], object], what: str) -> None:
+    """Queue fn on the inference thread without waiting for it.
+
+    The first call on a thread pays one-time setup (CUDA kernels, cuDNN
+    autotuning): seconds on a GPU. Queued at load, real calls either find a
+    warm thread or wait behind the warm-up instead of paying for it themselves.
+    """
+
+    def run() -> None:
+        try:
+            fn()
+            LOGGER.debug(f"Warmed up {what} on the inference thread")
+        except Exception as err:  # a failed warm-up must not break the service
+            LOGGER.warning(f"Warm-up of {what} failed ({err}); the first call will be slower")
+
+    _INFERENCE_EXECUTOR.submit(run)
 
 # Official SAM 3 checkpoint. SAM 3.1 multiplex is a separate (incompatible)
 # weight file; this module targets the public `facebook/sam3` image + video
