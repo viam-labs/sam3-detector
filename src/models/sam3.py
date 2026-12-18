@@ -134,9 +134,8 @@ class Sam3(Vision, EasyResource):
         )
         self._prep.start()
 
-    def _load(self, device: str, backend: Optional[str] = None) -> Tuple[str, object, Optional[object]]:
+    def _load(self, device: str, backend: str) -> Tuple[str, object, Optional[object]]:
         """Load the models; runs on the preparation thread."""
-        backend = backend or self._choice.name
         use_video = video_predictor_supported(device, backend)
         # Image processor is always loaded: it is the CPU/MPS path and the
         # per-frame fallback if video propagation fails.
@@ -163,6 +162,11 @@ class Sam3(Vision, EasyResource):
         prep = self._prep
         prep.require_ready()
         with self._lock:
+            if prep is not self._prep:
+                # A backend switch landed after require_ready(): never adopt the
+                # old result; this raises for the new, unready preparation.
+                prep = self._prep
+                prep.require_ready()
             if self._loaded_from is prep:
                 return
             device, processor, video_predictor = prep.result

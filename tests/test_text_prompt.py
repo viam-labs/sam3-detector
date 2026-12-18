@@ -116,7 +116,7 @@ def test_masks_follow_their_detections_when_a_box_is_dropped():
     inst._lock = threading.Lock()
     inst._processor = processor
     inst._device, inst._label, inst._confidence_threshold = "cpu", "cup", 0.5
-    inst._backend = "onnx"  # no torch autocast
+    inst._choice = BackendChoice("onnx", "default")  # no torch autocast
 
     dets, masks = inst._sam3_text_prompt(np.zeros((8, 8, 3), np.uint8))
 
