@@ -84,6 +84,10 @@ case "$PLATFORM" in
     linux-cpu)
         echo "Installing PyTorch (CPU only)..."
         uv pip install "$TORCH_RANGE" torchvision --index-url "$CPU_INDEX"
+        # sam3 imports triton at load (sam3_tracker_utils -> model/edt.py). The CUDA wheels
+        # bring it along; the CPU index doesn't, so install it from PyPI. Importing it
+        # needs no GPU.
+        uv pip install triton
         ;;
     *)
         echo "Installing PyTorch (standard — includes MPS on macOS)..."
