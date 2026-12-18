@@ -16,7 +16,7 @@ case "$1" in
   --version) echo "uv 0.9.0" ;;
   venv) mkdir -p .venv/bin && printf '#!/bin/sh\\n' > .venv/bin/python && chmod +x .venv/bin/python ;;
   pip)
-    if [ "$2" = "freeze" ]; then printf 'numpy==1.26.4\\nPillow==11.0.0\\nosam==0.12.2\\n'; fi
+    if [ "$2" = "freeze" ]; then [ -z "$FAKE_UV_FREEZE_FAIL" ] || exit 1; printf 'numpy==1.26.4\\nPillow==11.0.0\\nosam==0.12.2\\n'; fi
     while [ $# -gt 0 ]; do
       if [ "$1" = "--constraint" ]; then cp "$2" "$PWD/constraints.seen"; fi
       shift
@@ -88,3 +88,10 @@ def test_torch_refused_on_jetson(module_dir):
     assert result.returncode != 0
     assert "use backend: onnx" in result.stderr
     assert "requirements-torch.txt" not in uv_log(module_dir)
+
+
+def test_backend_install_fails_when_base_versions_unreadable(module_dir):
+    setup(module_dir, "base")
+    result = setup(module_dir, "onnx", check=False, FAKE_UV_FREEZE_FAIL="1")
+    assert result.returncode != 0
+    assert "pip install -r requirements-onnx.txt" not in uv_log(module_dir)
