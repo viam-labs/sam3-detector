@@ -87,10 +87,18 @@ setup_base() {
 base_constraints() {
     out="$(mktemp)"
     names="$(sed -E 's/[[:space:]]*#.*//; s/[[:space:];<>=!~[].*//' requirements-base.txt | grep . | tr 'A-Z_' 'a-z-')"
-    uv pip freeze | while IFS= read -r line; do
+    # Freeze to a file first: a pipeline's status is its last command's (no
+    # pipefail in POSIX sh), so a failed freeze would otherwise yield no pins.
+    uv pip freeze > "$out.raw" || exit 1
+    while IFS= read -r line; do
         n="$(printf '%s' "${line%%==*}" | tr 'A-Z_' 'a-z-')"
         if printf '%s\n' "$names" | grep -qx "$n"; then printf '%s\n' "$line"; fi
-    done > "$out"
+    done < "$out.raw" > "$out"
+    rm -f "$out.raw"
+    if [ ! -s "$out" ]; then
+        echo "setup.sh: could not read installed base package versions" >&2
+        exit 1
+    fi
     echo "$out"
 }
 
