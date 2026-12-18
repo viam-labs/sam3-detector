@@ -44,6 +44,7 @@ from viam.rpc.dial import DialOptions
 from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
+from models.backend import resolve_backend, validate_backend
 from models.boxes import RawDetection, as_numpy, detections_from_processor_state
 from models.common import (
     SAM3_MODEL_ID,
@@ -171,11 +172,12 @@ class Sam3Segments(Vision, EasyResource):
     def new(cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> Self:
         instance = super().new(config, dependencies)
         instance._lock = threading.Lock()
+        instance._backend = resolve_backend(config.attributes.fields).name
         instance._apply_config(config, dependencies)
-        instance._device = select_device()
+        instance._device = select_device(instance._backend)
         LOGGER.debug(f"Loading SAM3 ImageProcessor ({SAM3_MODEL_ID}) on {instance._device}")
         instance._processor = load_image_processor(
-            instance._device, confidence_threshold=instance._confidence_threshold
+            instance._device, instance._backend, confidence_threshold=instance._confidence_threshold
         )
         LOGGER.info("SAM3 ImageProcessor loaded")
         warm_up_inference(
@@ -258,6 +260,7 @@ class Sam3Segments(Vision, EasyResource):
     @classmethod
     def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
         attrs = config.attributes.fields
+        validate_backend(attrs)
         if "camera_name" not in attrs or not attrs["camera_name"].string_value:
             raise ValueError("camera_name is required")
         if "label" not in attrs or not attrs["label"].string_value:
@@ -275,7 +278,7 @@ class Sam3Segments(Vision, EasyResource):
         """Run SAM3 text prompt. Returns (detections, binary masks aligned 1:1)."""
         pil = numpy_to_pil(color_np)
         with self._lock:
-            with sam3_amp_context(self._device):
+            with sam3_amp_context(self._device, self._backend):
                 state = self._processor.set_image(pil)
                 state = self._processor.set_text_prompt(self._label, state)
 
@@ -644,7 +647,7 @@ class Sam3Segments(Vision, EasyResource):
                 "device": self._device,
                 "depth_threshold_mm": float(self._depth_threshold_mm),
                 "min_points": float(self._min_points),
-                **runtime_info(),
+                **runtime_info(self._backend),
             }
         return {"error": f"unknown command: {cmd}"}
 

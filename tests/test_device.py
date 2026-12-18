@@ -120,5 +120,5 @@ def test_unrelated_error_is_not_rewritten():
 def test_sam3_amp_context_is_a_context_manager():
     from models.common import sam3_amp_context
 
-    with sam3_amp_context("cpu"):
+    with sam3_amp_context("cpu", "torch"):
         pass

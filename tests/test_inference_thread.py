@@ -177,12 +177,13 @@ def test_status_while_the_worker_writes_detections(monkeypatch):
     # status answers on the loop thread while inference adds frames to
     # _detections on the worker; iterating the live dict would raise
     # "dictionary changed size during iteration".
-    monkeypatch.setattr(sam3_mod, "runtime_info", dict)
+    monkeypatch.setattr(sam3_mod, "runtime_info", lambda backend: {})
     interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     inst = Sam3.__new__(Sam3)
     inst._frame_count = inst._window_start = inst._max_frames = 0
     inst._device, inst._label, inst._confidence_threshold = "cpu", "cup", 0.5
+    inst._backend = "onnx"
     inst._use_video, inst._propagation_interval = False, 1
     inst._detections = {i: [None] for i in range(20000)}
     stop = threading.Event()

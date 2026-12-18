@@ -1,4 +1,4 @@
-"""Guard: with SAM3_BACKEND=onnx our code path never imports torch or sam3.
+"""Guard: with backend "onnx" our code path never imports torch or sam3.
 
 Runs in the normal dev venv (torch may be installed); a meta_path finder makes
 any torch/sam3/osam import fail loudly. Proves the ONNX path is torch-free,
@@ -35,9 +35,9 @@ SCRIPT = textwrap.dedent(
     from models.sam3_segments import Sam3Segments
     from models.onnx_processor import OsamProcessor
 
-    assert common.select_device() == "cpu"
-    assert common.runtime_info()["backend"] == "onnx"
-    assert loader.video_predictor_supported("cuda") is False
+    assert common.select_device("onnx") == "cpu"
+    assert common.runtime_info("onnx")["backend"] == "onnx"
+    assert loader.video_predictor_supported("cuda", "onnx") is False
 
     class FakeClient:
         def segment(self, model, image, **kw):
@@ -47,6 +47,7 @@ SCRIPT = textwrap.dedent(
     seg = Sam3Segments.__new__(Sam3Segments)
     seg._lock = threading.Lock()
     seg._device = "cpu"
+    seg._backend = "onnx"
     seg._label = "cup"
     seg._confidence_threshold = 0.5
     seg._processor = OsamProcessor(FakeClient(), 0.5)
@@ -61,7 +62,7 @@ SCRIPT = textwrap.dedent(
 
 
 def test_onnx_path_never_imports_torch():
-    env = dict(os.environ, SAM3_BACKEND="onnx", PYTHONPATH=os.path.abspath(SRC))
+    env = dict(os.environ, PYTHONPATH=os.path.abspath(SRC))
     proc = subprocess.run([sys.executable, "-c", SCRIPT], env=env, capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert proc.stdout.strip().endswith("OK")
