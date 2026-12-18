@@ -22,11 +22,31 @@ from models.common import (
 LOGGER = getLogger(__name__)
 
 
+def skip_cuda_pos_enc_warmup(device: str) -> None:
+    """Let SAM3 build on CPU/MPS.
+
+    Upstream's builders warm the position-encoding cache with tensors created on
+    "cuda" (sam3/model/position_encoding.py), which fails with "Torch not compiled
+    with CUDA enabled" on a CPU-only robot. The warm-up only pre-fills a cache that
+    forward() fills on first use on the right device, so skip it off CUDA.
+    """
+    if device == "cuda":
+        return
+    import sam3.model_builder as builder
+
+    if getattr(builder, "_pos_enc_patched", False):
+        return
+    original = builder._create_position_encoding
+    builder._create_position_encoding = lambda precompute_resolution=None: original(None)
+    builder._pos_enc_patched = True
+
+
 def load_image_processor(device: str, confidence_threshold: float = 0.5):
     """Build a Sam3Processor on `device` from the local sam3.pt checkpoint."""
     from sam3.model.sam3_image_processor import Sam3Processor
     from sam3.model_builder import build_sam3_image_model
 
+    skip_cuda_pos_enc_warmup(device)
     checkpoint_path = resolve_checkpoint_path()
     LOGGER.debug(f"Loading SAM3 image model (checkpoint={checkpoint_path}) on {device}")
     try:
@@ -56,6 +76,7 @@ class DeviceAwareSam3VideoPredictor:
         from sam3.model.sam3_base_predictor import Sam3BasePredictor
         from sam3.model_builder import build_sam3_video_model
 
+        skip_cuda_pos_enc_warmup(device)
         checkpoint_path = resolve_checkpoint_path()
         LOGGER.debug(
             f"Loading SAM3 video model (checkpoint={checkpoint_path}) on {device}"
