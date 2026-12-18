@@ -188,8 +188,9 @@ class Sam3(Vision, EasyResource):
         """
         choice = resolve_backend(config.attributes.fields)
         restart = choice.name != self._choice.name or self._prep.state == "failed"
-        self._choice = choice
+        # Apply first: if it raises, the next reconfigure must still see the switch.
         self._apply_config(config, dependencies)
+        self._choice = choice
         self._reset_tracking_state()
         if restart:
             self._start_preparation()
@@ -588,6 +589,8 @@ class Sam3(Vision, EasyResource):
         status = dict(prep.status())
         if prep.state == "ready":  # importing the runtime before then would block the loop
             status.update(runtime_info(self._choice.name))
+            status["device"] = prep.result[0]
+            status["use_video"] = prep.result[2] is not None
         return {
             "total_frames_received": float(self._frame_count),
             "window_size": float(self._frame_count - self._window_start),
@@ -595,11 +598,9 @@ class Sam3(Vision, EasyResource):
             # list() copies the values in one step under the GIL: the worker may be
             # adding frames while status answers on the loop thread.
             "detections_cached": float(sum(len(v) for v in list(self._detections.values()))),
-            "device": self._device,
             "model_name": SAM3_MODEL_ID,
             "label": self._label,
             "confidence_threshold": float(self._confidence_threshold),
-            "use_video": self._use_video,
             "propagation_interval": float(self._propagation_interval),
             "backend": self._choice.name,
             "backend_source": self._choice.source,

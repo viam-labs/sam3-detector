@@ -241,8 +241,9 @@ class Sam3Segments(Vision, EasyResource):
         """
         choice = resolve_backend(config.attributes.fields)
         restart = choice.name != self._choice.name or self._prep.state == "failed"
-        self._choice = choice
+        # Apply first: if it raises, the next reconfigure must still see the switch.
         self._apply_config(config, dependencies)
+        self._choice = choice
         if restart:
             self._start_preparation()
             return
@@ -706,13 +707,13 @@ class Sam3Segments(Vision, EasyResource):
             status = dict(prep.status())
             if prep.state == "ready":  # importing the runtime before then would block the loop
                 status.update(runtime_info(self._choice.name))
+                status["device"] = prep.result[0]
             return {
                 "detector_name": self._detector_name,
                 "camera_name": self._camera_name,
                 "label": self._label,
                 "confidence_threshold": self._confidence_threshold,
                 "model_name": SAM3_MODEL_ID,
-                "device": self._device,
                 "depth_threshold_mm": float(self._depth_threshold_mm),
                 "min_points": float(self._min_points),
                 "backend": self._choice.name,
