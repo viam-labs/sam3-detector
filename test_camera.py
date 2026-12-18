@@ -22,6 +22,7 @@ from viam.robot.client import RobotClient
 from viam.rpc.dial import DialOptions
 
 from models.boxes import detections_from_processor_state
+from models.backend import resolve_backend
 from models.common import numpy_to_pil, select_device
 from models.loader import load_image_processor
 
@@ -87,10 +88,11 @@ async def main():
 
     await robot.close()
 
-    device = select_device()
+    backend = resolve_backend({}).name
+    device = select_device(backend)
     print(f"\nLoading SAM3 image processor on {device}...")
     print(f"Text prompt (no bounding box): {label!r}")
-    processor = load_image_processor(device, confidence_threshold=0.5)
+    processor = load_image_processor(device, backend, confidence_threshold=0.5)
 
     print("Running per-frame text prompts...")
     t0 = time.time()
