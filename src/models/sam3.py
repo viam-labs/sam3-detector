@@ -112,7 +112,6 @@ class Sam3(Vision, EasyResource):
         instance._processor = load_image_processor(
             instance._device, confidence_threshold=instance._confidence_threshold
         )
-        warm_up_inference(instance._warm_up, "the SAM3 image model")
         instance._video_predictor = None
         if instance._use_video:
             try:
@@ -130,6 +129,9 @@ class Sam3(Vision, EasyResource):
                 f"SAM3 per-frame image detector loaded on {instance._device} "
                 f"(video tracking requires CUDA)"
             )
+        # After both models load, so warm-up GPU work does not overlap the
+        # video predictor load.
+        warm_up_inference(instance._warm_up, "the SAM3 image model")
         return instance
 
     def reconfigure(
@@ -537,7 +539,9 @@ class Sam3(Vision, EasyResource):
             "total_frames_received": float(self._frame_count),
             "window_size": float(self._frame_count - self._window_start),
             "max_frames": float(self._max_frames),
-            "detections_cached": float(sum(len(v) for v in self._detections.values())),
+            # list() copies the values in one step under the GIL: the worker may be
+            # adding frames while status answers on the loop thread.
+            "detections_cached": float(sum(len(v) for v in list(self._detections.values()))),
             "device": self._device,
             "model_name": SAM3_MODEL_ID,
             "label": self._label,

@@ -1,6 +1,7 @@
 """Model work runs on one shared worker thread, off the module's event loop."""
 
 import asyncio
+import sys
 import threading
 import time
 
@@ -174,3 +175,35 @@ def test_close_waits_for_in_flight_detection(monkeypatch, tmp_path):
     asyncio.run(detect_then_close())
     assert seen == [True]
     assert not frame_dir.exists()
+
+
+def test_status_while_the_worker_writes_detections(monkeypatch):
+    # status answers on the loop thread while inference adds frames to
+    # _detections on the worker; iterating the live dict would raise
+    # "dictionary changed size during iteration".
+    monkeypatch.setattr(sam3_mod, "runtime_info", dict)
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    inst = Sam3.__new__(Sam3)
+    inst._frame_count = inst._window_start = inst._max_frames = 0
+    inst._device, inst._label, inst._confidence_threshold = "cpu", "cup", 0.5
+    inst._use_video, inst._propagation_interval = False, 1
+    inst._detections = {i: [None] for i in range(20000)}
+    stop = threading.Event()
+
+    def writer():  # the size keeps moving between 20000 and 21000
+        while not stop.is_set():
+            for k in range(-1000, 0):
+                inst._detections[k] = [None]
+            for k in range(-1000, 0):
+                del inst._detections[k]
+
+    t = threading.Thread(target=writer)
+    t.start()
+    try:
+        for _ in range(200):
+            assert inst._status()["detections_cached"] >= 20000
+    finally:
+        stop.set()
+        t.join()
+        sys.setswitchinterval(interval)
