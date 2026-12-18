@@ -148,3 +148,19 @@ def test_torch_weights_need_token(monkeypatch):
     monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
     with pytest.raises(PreparationError, match="HF_TOKEN is not set"):
         prepare.fetch_weights("torch", "cpu")
+
+
+def test_import_caches_invalidated_after_install_only(monkeypatch):
+    calls = []
+    monkeypatch.setattr(prepare.importlib, "invalidate_caches", lambda: calls.append("inv"))
+    run(
+        _prep(
+            installed=lambda b: False,
+            install=lambda b: calls.append("install"),
+            device=lambda b: calls.append("device") or "d",
+        )
+    )
+    assert calls == ["install", "inv", "device"]
+    calls.clear()
+    run(_prep(installed=lambda b: True, device=lambda b: calls.append("device") or "d"))
+    assert calls == ["device"]
