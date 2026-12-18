@@ -1,10 +1,13 @@
+import os
 import stat
 import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 
-from models import prepare
+from models import common, prepare
 from models.prepare import NotReadyError, Preparation, PreparationError
 
 
@@ -158,3 +161,34 @@ def test_import_caches_invalidated_after_install_only(monkeypatch):
     calls.clear()
     run(_prep(installed=lambda b: True, device=lambda b: calls.append("device") or "d"))
     assert calls == ["device"]
+
+
+def test_module_root_follows_sam3_root_env(tmp_path):
+    """A PyInstaller bundle's __file__ is under _MEIPASS; run.sh exports the real root."""
+    src = Path(prepare.__file__).resolve().parents[1]
+    out = subprocess.run(
+        [sys.executable, "-I", "-c",
+         f"import sys; sys.path.insert(0, {str(src)!r}); import models.prepare as p; print(p.MODULE_ROOT)"],
+        env={**os.environ, "SAM3_ROOT": str(tmp_path)}, capture_output=True, text=True, check=True,
+    )
+    assert out.stdout.strip() == str(tmp_path)
+
+
+def test_checkpoint_search_includes_sam3_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("SAM3_ROOT", str(tmp_path))
+    assert str(tmp_path) in common.checkpoint_search_dirs()
+
+
+def test_installer_env_silences_progress_bars_and_tolerates_bad_bytes(tmp_path, monkeypatch):
+    script = tmp_path / "setup.sh"
+    script.write_text(
+        '#!/bin/sh\necho "$TQDM_DISABLE $HF_HUB_DISABLE_PROGRESS_BARS"\nprintf "\\377\\n"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(prepare, "MODULE_ROOT", tmp_path)
+    monkeypatch.setattr(prepare, "is_jetson", lambda: False)
+    lines = []
+    monkeypatch.setattr(prepare.LOGGER, "info", lines.append)
+    prepare.install_backend("onnx")
+    assert lines[0] == "1 1"
+    assert len(lines) == 2  # the invalid byte did not raise

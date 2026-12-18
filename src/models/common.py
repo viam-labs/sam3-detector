@@ -250,6 +250,8 @@ def checkpoint_search_dirs() -> list:
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."),  # repo root
         os.getcwd(),
     ]
+    if os.environ.get("SAM3_ROOT"):  # where download_checkpoint.sh writes
+        search_dirs.append(os.environ["SAM3_ROOT"])
     if hasattr(sys, "_MEIPASS"):
         search_dirs.insert(0, sys._MEIPASS)
     return search_dirs

@@ -276,3 +276,32 @@ def test_set_label_works_while_preparing(seg):
     st = _status(seg)
     assert st["label"] == "cup"
     assert st["state"] == "installing"
+
+
+def test_status_device_comes_from_ready_preparation(svc):
+    assert "device" not in _status(svc) and "use_video" not in _status(svc)
+    FakePrep.made[0].finish(("cuda", MagicMock(), MagicMock()))
+    st = _status(svc)  # no detection call yet
+    assert (st["device"], st["use_video"]) == ("cuda", True)
+
+
+def test_segments_status_device_comes_from_ready_preparation(seg):
+    assert "device" not in _status(seg)
+    FakePrep.made[0].finish(("cuda", MagicMock()))
+    assert _status(seg)["device"] == "cuda"
+
+
+def _missing_camera_deps_switch(service):
+    with pytest.raises(KeyError):
+        service.reconfigure(_config(backend="torch"), {})
+    service.reconfigure(_config(backend="torch"), service.deps)
+    assert FakePrep.made[-1].backend == "torch"
+    assert FakePrep.made[-1].starts == 1
+
+
+def test_failed_backend_switch_is_retried_on_next_reconfigure(svc):
+    _missing_camera_deps_switch(svc)
+
+
+def test_segments_failed_backend_switch_is_retried_on_next_reconfigure(seg):
+    _missing_camera_deps_switch(seg)

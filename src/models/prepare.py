@@ -25,7 +25,8 @@ LOGGER = getLogger(__name__)
 
 T = TypeVar("T")
 
-MODULE_ROOT = Path(__file__).resolve().parents[2]
+# run.sh exports SAM3_ROOT; inside a PyInstaller bundle __file__ is under _MEIPASS.
+MODULE_ROOT = Path(os.environ.get("SAM3_ROOT") or Path(__file__).resolve().parents[2])
 
 JETSON_TORCH_MESSAGE = (
     "PyTorch on Jetson needs a JetPack build of torch installed by hand; "
@@ -58,6 +59,8 @@ def backend_installed(backend: str) -> bool:
 def _run_logged(cmd: List[str], env: Dict[str, str], what: str) -> None:
     """Run cmd, log each output line at info, raise PreparationError with the tail."""
     tail: Deque[str] = deque(maxlen=20)
+    # Progress bars redraw with \r, which would become one log line per update.
+    env = {**env, "TQDM_DISABLE": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"}
     proc = subprocess.Popen(
         [str(c) for c in cmd],
         cwd=str(MODULE_ROOT),
@@ -65,6 +68,7 @@ def _run_logged(cmd: List[str], env: Dict[str, str], what: str) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
     )
     assert proc.stdout is not None
     for line in proc.stdout:
