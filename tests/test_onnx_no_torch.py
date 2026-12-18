@@ -31,6 +31,7 @@ SCRIPT = textwrap.dedent(
 
     import numpy as np
     from models import common, loader
+    from models.backend import BackendChoice
     from models.sam3 import Sam3  # noqa: F401
     from models.sam3_segments import Sam3Segments
     from models.onnx_processor import OsamProcessor
@@ -47,7 +48,7 @@ SCRIPT = textwrap.dedent(
     seg = Sam3Segments.__new__(Sam3Segments)
     seg._lock = threading.Lock()
     seg._device = "cpu"
-    seg._backend = "onnx"
+    seg._choice = BackendChoice("onnx", "default")
     seg._label = "cup"
     seg._confidence_threshold = 0.5
     seg._processor = OsamProcessor(FakeClient(), 0.5)

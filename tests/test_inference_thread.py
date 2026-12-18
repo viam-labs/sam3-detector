@@ -74,6 +74,8 @@ def _segments(monkeypatch, threads):
     monkeypatch.setattr(seg_mod, "viam_image_to_numpy", lambda img: np.zeros((4, 4, 3), np.uint8))
     inst = Sam3Segments.__new__(Sam3Segments)
     inst._lock = threading.Lock()
+    inst.name = "svc"
+    inst._prep = inst._loaded_from = _ReadyPrep()
     inst._detector = None
 
     def slow_prompt(color_np):
