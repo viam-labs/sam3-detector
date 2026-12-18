@@ -13,6 +13,7 @@ from typing import Any, Optional
 from viam.logging import getLogger
 
 from models.common import (
+    backend,
     resolve_checkpoint_path,
     sam3_amp_context,
     select_device,
@@ -23,7 +24,12 @@ LOGGER = getLogger(__name__)
 
 
 def load_image_processor(device: str, confidence_threshold: float = 0.5):
-    """Build a Sam3Processor on `device` from the local sam3.pt checkpoint."""
+    """Build a Sam3Processor on `device` from the local sam3.pt checkpoint, or an OsamProcessor (ONNX Runtime via osam) when SAM3_BACKEND=onnx."""
+    if backend() == "onnx":
+        from models.onnx_processor import OsamProcessor, get_client
+
+        return OsamProcessor(get_client(device), confidence_threshold=confidence_threshold)
+
     from sam3.model.sam3_image_processor import Sam3Processor
     from sam3.model_builder import build_sam3_image_model
 
@@ -151,7 +157,7 @@ def video_predictor_supported(device: str) -> bool:
     offloaded. We enable the video path on CUDA; image-processor fallback
     everywhere else (including MPS).
     """
-    return device == "cuda"
+    return device == "cuda" and backend() == "torch"
 
 
 # Re-export so callers can `from models.loader import select_device`.

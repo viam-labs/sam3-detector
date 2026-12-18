@@ -91,3 +91,28 @@ def test_set_label_rejects_empty():
     result = asyncio.run(inst.do_command({"command": "set_label", "label": "  "}))
     assert "error" in result
     assert inst._label == "cup"
+
+
+def test_masks_follow_their_detections_when_a_box_is_dropped(monkeypatch):
+    from models.sam3_segments import Sam3Segments
+
+    monkeypatch.setenv("SAM3_BACKEND", "onnx")  # no torch autocast
+    first, second = np.zeros((8, 8), bool), np.zeros((8, 8), bool)
+    first[0, 0] = True
+    second[4:6, 4:6] = True
+    processor = MagicMock()
+    processor.set_text_prompt.return_value = {
+        # The first box is degenerate (zero width) and gets dropped.
+        "boxes": np.array([[1, 1, 1, 3], [4, 4, 6, 6]], np.float32),
+        "scores": np.array([0.9, 0.8], np.float32),
+        "masks": np.stack([first, second]),
+    }
+    inst = Sam3Segments.__new__(Sam3Segments)
+    inst._lock = threading.Lock()
+    inst._processor = processor
+    inst._device, inst._label, inst._confidence_threshold = "cpu", "cup", 0.5
+
+    dets, masks = inst._sam3_text_prompt(np.zeros((8, 8, 3), np.uint8))
+
+    assert [(d.x_min, d.y_min) for d in dets] == [(4, 4)]
+    assert np.array_equal(masks[0], second)
