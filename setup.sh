@@ -13,6 +13,11 @@ PYTHON_VERSION="3.12"
 CUDA_TORCH="torch==2.9.1"
 CUDA_TORCHVISION="torchvision==0.24.1"
 
+# The other builds float within a range, but stay below torch 2.16: it removed
+# torch.jit.script, which sam3 calls at import (sam3/model/box_ops.py), so an
+# unpinned first_run on a fresh robot installed 2.16 and the module failed to start.
+TORCH_RANGE="torch<2.16"
+
 . ./detect_target.sh
 
 install_uv() {
@@ -70,7 +75,7 @@ fi
 case "$PLATFORM" in
     linux-rocm)
         echo "Installing PyTorch with ROCm support (AMD GPUs)..."
-        uv pip install torch torchvision --index-url "$ROCM_INDEX"
+        uv pip install "$TORCH_RANGE" torchvision --index-url "$ROCM_INDEX"
         ;;
     linux-cuda)
         echo "Installing PyTorch with CUDA 12.8 support (NVIDIA GPUs)..."
@@ -78,11 +83,11 @@ case "$PLATFORM" in
         ;;
     linux-cpu)
         echo "Installing PyTorch (CPU only)..."
-        uv pip install torch torchvision --index-url "$CPU_INDEX"
+        uv pip install "$TORCH_RANGE" torchvision --index-url "$CPU_INDEX"
         ;;
     *)
         echo "Installing PyTorch (standard — includes MPS on macOS)..."
-        uv pip install torch torchvision
+        uv pip install "$TORCH_RANGE" torchvision
         ;;
 esac
 

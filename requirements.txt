@@ -8,6 +8,8 @@ einops
 pycocotools
 psutil
 pyinstaller
+# sam3 imports pkg_resources, which setuptools 81 removed.
+setuptools<81
 sam3 @ git+https://github.com/facebookresearch/sam3.git
 # torch and torchvision are installed separately by setup.sh with the correct
 # platform-specific index URL (PyPI, CPU, CUDA, or ROCm). Listing them here
