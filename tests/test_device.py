@@ -36,9 +36,9 @@ def test_sam3_model_builder_imports_after_tqdm_silence():
     from sam3.model_builder import build_sam3_image_model
 
     assert callable(build_sam3_image_model)
-    assert video_predictor_supported("cuda") is True
-    assert video_predictor_supported("cpu") is False
-    assert video_predictor_supported("mps") is False
+    assert video_predictor_supported("cuda", "torch") is True
+    assert video_predictor_supported("cpu", "torch") is False
+    assert video_predictor_supported("mps", "torch") is False
 
 
 def test_model_id_is_public_sam3_not_sam2():
