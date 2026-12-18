@@ -5,6 +5,7 @@ import threading
 from unittest.mock import MagicMock
 
 import numpy as np
+from models.backend import BackendChoice
 from models.boxes import RawDetection
 from models.sam3 import Sam3, _to_viam
 
@@ -55,7 +56,7 @@ def test_image_propagation_uses_text_prompt_not_a_box():
     inst._processor = processor
     inst._label = "stemless wine glass"
     inst._confidence_threshold = 0.5
-    inst._device, inst._backend = "cpu", "torch"
+    inst._device, inst._choice = "cpu", BackendChoice("torch", "default")
 
     image = np.zeros((80, 100, 3), dtype=np.uint8)
     dets = inst._run_image_on_array(image)

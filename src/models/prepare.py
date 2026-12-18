@@ -7,6 +7,7 @@ once `prep.state == "ready"`.
 
 from __future__ import annotations
 
+import importlib
 import os
 import subprocess
 import sys
@@ -136,6 +137,8 @@ class Preparation(Generic[T]):
                 self.state = "installing"
                 if not self._installed(self.backend):
                     self._install(self.backend)
+                    # Packages just installed into this interpreter's venv.
+                    importlib.invalidate_caches()
                 dev = self._device(self.backend)
                 self.state = "downloading weights"
                 self._weights(self.backend, dev)

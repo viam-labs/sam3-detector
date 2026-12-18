@@ -14,6 +14,7 @@ from viam.resource.manager import ResourceManager
 from viam.services.vision import Vision
 
 import sdk_reconfigure
+from models.backend import BackendChoice
 from models.sam3 import Sam3
 from models.sam3_segments import Sam3Segments
 
@@ -173,6 +174,8 @@ def _bare_sam3():
     svc._initial_point = None
     svc._processor = SimpleNamespace(confidence_threshold=0.5)
     svc._video_predictor = object()
+    svc._choice = BackendChoice("onnx", "default")
+    svc._prep = SimpleNamespace(state="ready")
     return svc
 
 

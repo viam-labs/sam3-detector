@@ -9,6 +9,7 @@ import numpy as np
 
 import models.sam3 as sam3_mod
 import models.sam3_segments as seg_mod
+from models.backend import BackendChoice
 from models.sam3 import Sam3
 from models.sam3_segments import Sam3Segments
 
@@ -39,10 +40,26 @@ def _ticks_during(coro_factory):
     return asyncio.run(main())
 
 
+class _ReadyPrep:
+    state = "ready"
+    error = ""
+
+    def __init__(self, result=("cpu", None, None)):
+        self.result = result
+
+    def require_ready(self):
+        pass
+
+    def status(self):
+        return {"state": self.state, "error": self.error}
+
+
 def _sam3(monkeypatch, threads):
     monkeypatch.setattr(sam3_mod, "viam_image_to_numpy", lambda img: np.zeros((4, 4, 3), np.uint8))
     inst = Sam3.__new__(Sam3)
     inst._lock = threading.Lock()
+    inst.name = "svc"
+    inst._prep = _ReadyPrep()
 
     def slow_detect(image_np):
         threads.append(threading.current_thread().name)
@@ -187,7 +204,8 @@ def test_status_while_the_worker_writes_detections(monkeypatch):
     inst = Sam3.__new__(Sam3)
     inst._frame_count = inst._window_start = inst._max_frames = 0
     inst._device, inst._label, inst._confidence_threshold = "cpu", "cup", 0.5
-    inst._backend = "onnx"
+    inst._choice = BackendChoice("onnx", "default")
+    inst._prep = _ReadyPrep()
     inst._use_video, inst._propagation_interval = False, 1
     inst._detections = {i: [None] for i in range(20000)}
     stop = threading.Event()
