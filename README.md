@@ -46,7 +46,7 @@ viam module reload --part-id=<part-id-of-the-linux-machine>
 ```
 
 That cloud job now packages **source** (seconds, not a 5 GB PyInstaller bundle).
-On the robot, `first_run.sh` then runs `./setup.sh` and downloads `sam3.pt` with
+On the robot, `first_run.sh` then runs `./setup.sh base`; the torch backend downloads `sam3.pt` with
 `HF_TOKEN` (module startup cannot: viam-server’s 2-minute resource timeout).
 See [Hugging Face access](#hugging-face-access).
 
@@ -54,7 +54,7 @@ If the tree is **already** on the robot with a venv (skip the cloud builder):
 
 ```bash
 cd ~/viam/sam3-detector
-./setup.sh && ./login_hf.sh && ./download_checkpoint.sh
+./setup.sh base && ./setup.sh torch && ./login_hf.sh && ./download_checkpoint.sh
 viam module reload-local --part-id=<part-id> --no-build
 ```
 
@@ -145,7 +145,7 @@ will never use a GPU no matter what hardware is present. The published
 
 ```bash
 cd ~/viam/sam3-detector
-./setup.sh                          # venv + platform torch + deps
+./setup.sh base && ./setup.sh torch   # venv + platform torch + deps
 PYTHONPATH=src python -m pytest tests -q
 ```
 
