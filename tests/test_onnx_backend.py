@@ -20,18 +20,6 @@ def fake_ort(monkeypatch):
     return ort
 
 
-@pytest.mark.parametrize(
-    "value,expected",
-    [(None, "torch"), ("", "torch"), ("torch", "torch"), ("onnx", "onnx"), (" ONNX ", "onnx"), ("bogus", "torch")],
-)
-def test_backend_parsing(monkeypatch, value, expected):
-    if value is None:
-        monkeypatch.delenv("SAM3_BACKEND", raising=False)
-    else:
-        monkeypatch.setenv("SAM3_BACKEND", value)
-    assert common.backend() == expected
-
-
 def test_onnx_device_cuda_needs_provider_and_device_node(monkeypatch, fake_ort):
     fake_ort.providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
     monkeypatch.setattr(common.os.path, "exists", lambda p: p == "/dev/nvidiactl")
@@ -50,19 +38,16 @@ def test_onnx_device_cpu_without_cuda_provider(monkeypatch, fake_ort):
     assert common.onnx_device() == "cpu"
 
 
-def test_select_device_onnx(monkeypatch, fake_ort):
-    monkeypatch.setenv("SAM3_BACKEND", "onnx")
-    assert common.select_device() == "cpu"
+def test_select_device_onnx(fake_ort):
+    assert common.select_device("onnx") == "cpu"
 
 
-def test_amp_context_is_null_under_onnx(monkeypatch):
-    monkeypatch.setenv("SAM3_BACKEND", "onnx")
-    assert isinstance(common.sam3_amp_context("cuda"), nullcontext)
+def test_amp_context_is_null_under_onnx():
+    assert isinstance(common.sam3_amp_context("cuda", "onnx"), nullcontext)
 
 
-def test_runtime_info_onnx(monkeypatch, fake_ort):
-    monkeypatch.setenv("SAM3_BACKEND", "onnx")
-    info = common.runtime_info()
+def test_runtime_info_onnx(fake_ort):
+    info = common.runtime_info("onnx")
     assert info["backend"] == "onnx"
     assert info["onnxruntime_version"] == "0.0-test"
     assert info["providers"] == "CPUExecutionProvider"

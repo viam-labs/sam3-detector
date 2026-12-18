@@ -55,6 +55,7 @@ def test_image_propagation_uses_text_prompt_not_a_box():
     inst._processor = processor
     inst._label = "stemless wine glass"
     inst._confidence_threshold = 0.5
+    inst._device, inst._backend = "cpu", "torch"
 
     image = np.zeros((80, 100, 3), dtype=np.uint8)
     dets = inst._run_image_on_array(image)
@@ -93,10 +94,9 @@ def test_set_label_rejects_empty():
     assert inst._label == "cup"
 
 
-def test_masks_follow_their_detections_when_a_box_is_dropped(monkeypatch):
+def test_masks_follow_their_detections_when_a_box_is_dropped():
     from models.sam3_segments import Sam3Segments
 
-    monkeypatch.setenv("SAM3_BACKEND", "onnx")  # no torch autocast
     first, second = np.zeros((8, 8), bool), np.zeros((8, 8), bool)
     first[0, 0] = True
     second[4:6, 4:6] = True
@@ -111,6 +111,7 @@ def test_masks_follow_their_detections_when_a_box_is_dropped(monkeypatch):
     inst._lock = threading.Lock()
     inst._processor = processor
     inst._device, inst._label, inst._confidence_threshold = "cpu", "cup", 0.5
+    inst._backend = "onnx"  # no torch autocast
 
     dets, masks = inst._sam3_text_prompt(np.zeros((8, 8, 3), np.uint8))
 

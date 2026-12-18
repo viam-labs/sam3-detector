@@ -36,6 +36,7 @@ from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
 from models.boxes import RawDetection, detections_from_processor_state, detections_from_video_outputs
+from models.backend import resolve_backend, validate_backend
 from models.common import (
     SAM3_MODEL_ID,
     numpy_to_pil,
@@ -96,6 +97,7 @@ class Sam3(Vision, EasyResource):
     ) -> Self:
         instance = super().new(config, dependencies)
         instance._lock = threading.Lock()
+        instance._backend = resolve_backend(config.attributes.fields).name
         instance._detections = {}
         instance._last_detections = []
         instance._frame_count = 0
@@ -104,18 +106,18 @@ class Sam3(Vision, EasyResource):
         instance._frame_dir = None
         instance._apply_config(config, dependencies)
         instance._frame_dir = tempfile.mkdtemp(prefix="sam3_frames_")
-        instance._device = select_device()
-        instance._use_video = video_predictor_supported(instance._device)
+        instance._device = select_device(instance._backend)
+        instance._use_video = video_predictor_supported(instance._device, instance._backend)
 
         # Image processor is always loaded: it is the CPU/MPS path and the
         # per-frame fallback if video propagation fails.
         instance._processor = load_image_processor(
-            instance._device, confidence_threshold=instance._confidence_threshold
+            instance._device, instance._backend, confidence_threshold=instance._confidence_threshold
         )
         instance._video_predictor = None
         if instance._use_video:
             try:
-                instance._video_predictor = load_video_predictor(instance._device)
+                instance._video_predictor = load_video_predictor(instance._device, instance._backend)
                 LOGGER.info("SAM3 video predictor loaded (text-prompt tracking)")
             except Exception as err:
                 LOGGER.warning(
@@ -211,6 +213,7 @@ class Sam3(Vision, EasyResource):
         cls, config: ComponentConfig
     ) -> Tuple[Sequence[str], Sequence[str]]:
         attrs = config.attributes.fields
+        validate_backend(attrs)
         if "camera_name" not in attrs or not attrs["camera_name"].string_value:
             raise ValueError("camera_name is required")
         if "label" not in attrs or not attrs["label"].string_value:
@@ -260,7 +263,7 @@ class Sam3(Vision, EasyResource):
 
     def _run_image_on_array(self, image_np: np.ndarray) -> List[Detection]:
         pil = numpy_to_pil(image_np)
-        with sam3_amp_context(self._device):
+        with sam3_amp_context(self._device, self._backend):
             state = self._processor.set_image(pil)
             state = self._processor.set_text_prompt(self._label, state)
         raw = detections_from_processor_state(
@@ -548,5 +551,5 @@ class Sam3(Vision, EasyResource):
             "confidence_threshold": float(self._confidence_threshold),
             "use_video": self._use_video,
             "propagation_interval": float(self._propagation_interval),
-            **runtime_info(),
+            **runtime_info(self._backend),
         }
