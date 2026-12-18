@@ -1,13 +1,7 @@
-viam-sdk==0.83.0
-typing-extensions
-numpy>=1.26,<2
-pillow
-opencv-python-headless
+# Dependencies for backend: torch (on top of requirements-base.txt).
 huggingface-hub
 einops
 pycocotools
-psutil
-pyinstaller
 sam3 @ git+https://github.com/facebookresearch/sam3.git
 # torch and torchvision are installed separately by setup.sh with the correct
 # platform-specific index URL (PyPI, CPU, CUDA, or ROCm). Listing them here

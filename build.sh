@@ -39,7 +39,7 @@ if [ "$PACKAGE" = "source" ]; then
         extra="$extra checkpoints"
         echo "Including checkpoints/ ($(du -sh checkpoints | cut -f1))"
     else
-        echo "WARNING: checkpoints/ missing; robot first_run.sh will download sam3.pt using HF_TOKEN"
+        echo "WARNING: checkpoints/ missing; the torch backend will download sam3.pt using HF_TOKEN on the robot"
     fi
     if [ -f hf_token ]; then
         extra="$extra hf_token"
@@ -49,12 +49,12 @@ if [ "$PACKAGE" = "source" ]; then
     tar --exclude='__pycache__' --exclude='*.pyc' -czf module.tar.gz \
         meta.json run.sh start first_run.sh load_hf_env.sh \
         setup.sh detect_target.sh download_checkpoint.sh login_hf.sh \
-        requirements.txt requirements-onnx.txt pyproject.toml .python-version \
+        requirements-base.txt requirements-onnx.txt requirements-torch.txt pyproject.toml .python-version \
         src \
         viam_sam3-detector_sam3.md viam_sam3-detector_sam3-segments.md \
         $extra
     echo "Built module.tar.gz ($(du -h module.tar.gz | cut -f1))"
-    echo "On the robot, first_run.sh runs ./setup.sh and downloads sam3.pt with HF_TOKEN."
+    echo "On the robot, first_run.sh runs ./setup.sh base; the module installs its backend on demand."
     exit 0
 fi
 
@@ -68,8 +68,9 @@ export SAM2_BUILD_TARGET="$SAM3_BUILD_TARGET"
 echo "Building PyInstaller bundle for target: $SAM3_BUILD_TARGET"
 
 # Ensure dependencies are installed (creates venv, installs correct torch).
-# PyInstaller bundles are torch-only; ignore SAM3_BACKEND here.
-SAM3_BACKEND= ./setup.sh
+# PyInstaller bundles are torch-only.
+./setup.sh base && ./setup.sh torch
+uv pip install pyinstaller
 
 # Use the venv python directly — never uv run/uv sync, which would
 # re-resolve torch from PyPI and overwrite the GPU-enabled version.

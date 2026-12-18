@@ -1,0 +1,9 @@
+# Shared by every backend. first_run.sh installs this; backend installs
+# (./setup.sh onnx|torch) pin these to their installed versions.
+viam-sdk==0.83.0
+typing-extensions
+numpy>=1.26,<2
+pillow
+opencv-python-headless
+psutil
+tqdm
