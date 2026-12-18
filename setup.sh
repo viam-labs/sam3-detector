@@ -58,14 +58,23 @@ echo "Build target: $PLATFORM"
 
 ensure_uv
 
+SAM3_BACKEND_NORM="$(printf '%s' "${SAM3_BACKEND:-torch}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+
+# uv pip install never removes packages, so a venv built for the other backend
+# would keep them (torch alone is GBs). Venvs from before the marker are torch.
+if [ -d .venv ] && [ "$(cat .venv/.sam3-backend 2>/dev/null || echo torch)" != "$SAM3_BACKEND_NORM" ]; then
+    echo "Backend changed to $SAM3_BACKEND_NORM: recreating the virtual environment..."
+    rm -rf .venv
+fi
+
 # Create venv if it doesn't exist.
 if [ ! -d .venv ]; then
     echo "Creating virtual environment..."
     uv venv --python "$PYTHON_VERSION"
 fi
+printf '%s\n' "$SAM3_BACKEND_NORM" > .venv/.sam3-backend
 
 # SAM3_BACKEND=onnx: ONNX Runtime via osam. No torch, no sam3, no HF token.
-SAM3_BACKEND_NORM="$(printf '%s' "${SAM3_BACKEND:-torch}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 if [ "$SAM3_BACKEND_NORM" = "onnx" ]; then
     echo "Installing ONNX backend dependencies (osam + onnxruntime)..."
     ONNX_OVERRIDES=""
