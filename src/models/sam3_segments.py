@@ -287,19 +287,18 @@ class Sam3Segments(Vision, EasyResource):
         dets = detections_from_processor_state(
             state, self._label, min_score=self._confidence_threshold
         )
-        masks_t = state.get("masks")
+        # as_numpy handles torch tensors (incl. bf16) and plain arrays alike.
+        arr = as_numpy(state.get("masks"))
+        if arr is not None and arr.ndim == 2:
+            arr = arr[None, ...]
         masks: List[np.ndarray] = []
-        if masks_t is not None:
-            # as_numpy handles torch tensors (incl. bf16) and plain arrays alike.
-            arr = as_numpy(masks_t)
-            if arr.ndim == 2:
-                arr = arr[None, ...]
-            for i in range(len(dets)):
-                if i < len(arr):
-                    masks.append(np.squeeze(arr[i]).astype(bool))
-        # If mask count drifted, derive from boxes via empty skip.
-        while len(masks) < len(dets):
-            masks.append(np.zeros(color_np.shape[:2], dtype=bool))
+        for d in dets:
+            # Filtering can drop boxes: object_id is the box's index in state.
+            i = d.object_id
+            if arr is not None and i is not None and i < len(arr):
+                masks.append(np.squeeze(arr[i]).astype(bool))
+            else:
+                masks.append(np.zeros(color_np.shape[:2], dtype=bool))
         return dets, masks
 
     async def _maybe_filter_with_upstream(
