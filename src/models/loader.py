@@ -13,7 +13,6 @@ from typing import Any, Optional
 from viam.logging import getLogger
 
 from models.common import (
-    backend,
     resolve_checkpoint_path,
     sam3_amp_context,
     select_device,
@@ -23,9 +22,9 @@ from models.common import (
 LOGGER = getLogger(__name__)
 
 
-def load_image_processor(device: str, confidence_threshold: float = 0.5):
-    """Build a Sam3Processor on `device` from the local sam3.pt checkpoint, or an OsamProcessor (ONNX Runtime via osam) when SAM3_BACKEND=onnx."""
-    if backend() == "onnx":
+def load_image_processor(device: str, backend: str, confidence_threshold: float = 0.5):
+    """Build a Sam3Processor on `device` from the local sam3.pt checkpoint, or an OsamProcessor (ONNX Runtime via osam) when backend is "onnx"."""
+    if backend == "onnx":
         from models.onnx_processor import OsamProcessor, get_client
 
         return OsamProcessor(get_client(device), confidence_threshold=confidence_threshold)
@@ -58,7 +57,7 @@ class DeviceAwareSam3VideoPredictor:
     reset_session, close_session.
     """
 
-    def __init__(self, device: str):
+    def __init__(self, device: str, backend: str = "torch"):
         from sam3.model.sam3_base_predictor import Sam3BasePredictor
         from sam3.model_builder import build_sam3_video_model
 
@@ -67,6 +66,7 @@ class DeviceAwareSam3VideoPredictor:
             f"Loading SAM3 video model (checkpoint={checkpoint_path}) on {device}"
         )
         self.device = device
+        self.backend = backend
         self._base = Sam3BasePredictor()
         self._base.async_loading_frames = False
         self._base.video_loader_type = "cv2"
@@ -88,7 +88,7 @@ class DeviceAwareSam3VideoPredictor:
         return self._base.handle_request(request)
 
     def handle_stream_request(self, request: dict):
-        with sam3_amp_context(self.device):
+        with sam3_amp_context(self.device, self.backend):
             yield from self._base.handle_stream_request(request)
 
     def _add_prompt(self, request: dict) -> dict:
@@ -137,27 +137,27 @@ class DeviceAwareSam3VideoPredictor:
         filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
 
         with torch.inference_mode():
-            with sam3_amp_context(self.device):
+            with sam3_amp_context(self.device, self.backend):
                 frame_idx, outputs = self._base.model.add_prompt(**filtered_kwargs)
         return {"frame_index": frame_idx, "outputs": outputs}
 
 
-def load_video_predictor(device: str) -> Optional[Any]:
+def load_video_predictor(device: str, backend: str = "torch") -> Optional[Any]:
     """Load the video predictor. Returns None on non-CUDA devices when the
     official video I/O path would call `.cuda()` internally despite our
     wrapper (some helpers still hardcode CUDA). We still try on cuda/mps/cpu
     via DeviceAwareSam3VideoPredictor; callers should fall back to the image
     processor if this raises.
     """
-    return DeviceAwareSam3VideoPredictor(device=device)
+    return DeviceAwareSam3VideoPredictor(device=device, backend=backend)
 
 
-def video_predictor_supported(device: str) -> bool:
+def video_predictor_supported(device: str, backend: str) -> bool:
     """SAM3's video I/O still contains `.cuda()` calls unless frames are
     offloaded. We enable the video path on CUDA; image-processor fallback
     everywhere else (including MPS).
     """
-    return device == "cuda" and backend() == "torch"
+    return device == "cuda" and backend == "torch"
 
 
 # Re-export so callers can `from models.loader import select_device`.

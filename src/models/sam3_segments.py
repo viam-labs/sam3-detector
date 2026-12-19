@@ -43,17 +43,24 @@ from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
 from models.boxes import RawDetection, as_numpy, detections_from_processor_state
+from models.backend import (
+    BackendChoice,
+    forget_backend,
+    note_backend_in_use,
+    resolve_backend,
+    validate_backend,
+)
 from models.common import (
     SAM3_MODEL_ID,
     numpy_to_pil,
     run_inference,
     sam3_amp_context,
-    select_device,
     runtime_info,
     viam_image_to_numpy,
     warm_up_inference,
 )
 from models.loader import load_image_processor
+from models.prepare import Preparation
 from spatialmath import transform_points_with_pose
 
 LOGGER = getLogger(__name__)
@@ -149,7 +156,7 @@ class Sam3Segments(Vision, EasyResource):
 
     MODEL: ClassVar[Model] = Model(ModelFamily("viam", "sam3-detector"), "sam3-segments")
 
-    _processor: object
+    _processor: object = None
     _device: str = "cpu"
     _camera: ResourceBase
     _detector: Optional[ResourceBase] = None
@@ -164,6 +171,9 @@ class Sam3Segments(Vision, EasyResource):
     _debug: bool = False
     _robot_client: Optional[RobotClient] = None
     _lock: threading.Lock
+    _choice: BackendChoice
+    _prep: Preparation
+    _loaded_from: Optional[Preparation] = None  # the preparation _processor came from
 
     @classmethod
     def new(
@@ -171,30 +181,78 @@ class Sam3Segments(Vision, EasyResource):
     ) -> Self:
         instance = super().new(config, dependencies)
         instance._lock = threading.Lock()
+        instance._choice = resolve_backend(config.attributes.fields)
         instance._apply_config(config, dependencies)
-        instance._device = select_device()
-        LOGGER.debug(f"Loading SAM3 ImageProcessor ({SAM3_MODEL_ID}) on {instance._device}")
-        instance._processor = load_image_processor(
-            instance._device, confidence_threshold=instance._confidence_threshold
-        )
-        LOGGER.info("SAM3 ImageProcessor loaded")
-        warm_up_inference(
-            lambda: instance._sam3_text_prompt(np.zeros((480, 640, 3), dtype=np.uint8)),
-            "the SAM3 image model",
-        )
+        instance._start_preparation()
         instance._robot_client = None
         return instance
+
+    def _start_preparation(self) -> None:
+        """Install, download and load in the background; new()/reconfigure() return at once."""
+        backend = self._choice.name
+        with self._lock:
+            self._processor = None
+            self._loaded_from = None
+            self._prep = Preparation(backend, lambda device: self._load(device, backend))
+        note_backend_in_use(self.name, backend)
+        LOGGER.info(
+            f"Using the {backend} backend ({self._choice.source}); "
+            f'set "backend": "onnx" or "torch" on the service to change it'
+        )
+        self._prep.start()
+
+    def _load(self, device: str, backend: str) -> Tuple[str, object]:
+        """Load the image processor; runs on the preparation thread."""
+        LOGGER.debug(f"Loading SAM3 ImageProcessor ({SAM3_MODEL_ID}) on {device}")
+        processor = load_image_processor(
+            device, backend, confidence_threshold=self._confidence_threshold
+        )
+        LOGGER.info("SAM3 ImageProcessor loaded")
+        # Uses the processor just built: the preparation is not ready yet, so
+        # self._processor is not set.
+        warm_up_inference(
+            lambda: self._sam3_text_prompt(
+                np.zeros((480, 640, 3), dtype=np.uint8), processor, device, backend
+            ),
+            "the SAM3 image model",
+        )
+        return device, processor
+
+    def _ensure_ready(self) -> None:
+        """Raise NotReadyError until the preparation finishes, then adopt its processor."""
+        prep = self._prep
+        prep.require_ready()
+        with self._lock:
+            if prep is not self._prep:
+                # A backend switch landed after require_ready(): never adopt the
+                # old result; this raises for the new, unready preparation.
+                prep = self._prep
+                prep.require_ready()
+            if self._loaded_from is prep:
+                return
+            self._device, self._processor = prep.result
+            if hasattr(self._processor, "confidence_threshold"):
+                self._processor.confidence_threshold = self._confidence_threshold
+            self._loaded_from = prep
 
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
-        """Swap camera and detector clients and keep the loaded SAM3 weights.
+        """Swap camera and detector clients and keep the loaded SAM3 weights
+        (a changed backend, or a failed preparation, starts a new background one).
 
         Called when an underlying dependency such as the RealSense reconfigures.
         The frame-system robot client is left open; only the dependency handles
         and thresholds change.
         """
+        choice = resolve_backend(config.attributes.fields)
+        restart = choice.name != self._choice.name or self._prep.state == "failed"
+        # Apply first: if it raises, the next reconfigure must still see the switch.
         self._apply_config(config, dependencies)
+        self._choice = choice
+        if restart:
+            self._start_preparation()
+            return
         LOGGER.info(
             f"Reconfigured {self.name} with camera {self._camera_name!r} "
             f"without reloading the SAM3 model"
@@ -269,6 +327,7 @@ class Sam3Segments(Vision, EasyResource):
         cls, config: ComponentConfig
     ) -> Tuple[Sequence[str], Sequence[str]]:
         attrs = config.attributes.fields
+        validate_backend(attrs)
         if "camera_name" not in attrs or not attrs["camera_name"].string_value:
             raise ValueError("camera_name is required")
         if "label" not in attrs or not attrs["label"].string_value:
@@ -282,13 +341,24 @@ class Sam3Segments(Vision, EasyResource):
             deps.append(attrs["detector_name"].string_value)
         return deps, []
 
-    def _sam3_text_prompt(self, color_np: np.ndarray) -> Tuple[List[RawDetection], List[np.ndarray]]:
-        """Run SAM3 text prompt. Returns (detections, binary masks aligned 1:1)."""
+    def _sam3_text_prompt(
+        self,
+        color_np: np.ndarray,
+        processor: object = None,
+        device: Optional[str] = None,
+        backend: Optional[str] = None,
+    ) -> Tuple[List[RawDetection], List[np.ndarray]]:
+        """Run SAM3 text prompt. Returns (detections, binary masks aligned 1:1).
+
+        processor/device/backend default to the adopted ones; the warm-up passes
+        the ones _load just built.
+        """
+        processor = processor or self._processor
         pil = numpy_to_pil(color_np)
         with self._lock:
-            with sam3_amp_context(self._device):
-                state = self._processor.set_image(pil)
-                state = self._processor.set_text_prompt(self._label, state)
+            with sam3_amp_context(device or self._device, backend or self._choice.name):
+                state = processor.set_image(pil)
+                state = processor.set_text_prompt(self._label, state)
 
         dets = detections_from_processor_state(
             state, self._label, min_score=self._confidence_threshold
@@ -459,6 +529,7 @@ class Sam3Segments(Vision, EasyResource):
 
     def _decode_and_prompt(self, image: ViamImage) -> Tuple[List[RawDetection], List[np.ndarray]]:
         """Runs on the inference thread."""
+        self._ensure_ready()
         return self._sam3_text_prompt(viam_image_to_numpy(image))
 
     async def get_object_point_clouds(
@@ -606,6 +677,7 @@ class Sam3Segments(Vision, EasyResource):
         )
 
     async def close(self):
+        forget_backend(self.name)  # an in-flight preparation is a daemon thread
         if self._robot_client is not None:
             await self._robot_client.close()
             self._robot_client = None
@@ -631,16 +703,22 @@ class Sam3Segments(Vision, EasyResource):
             LOGGER.info(f"Text prompt set to {label!r}")
             return {"status": f"label set to {label!r}"}
         if cmd == "status":
+            prep = self._prep
+            status = dict(prep.status())
+            if prep.state == "ready":  # importing the runtime before then would block the loop
+                status.update(runtime_info(self._choice.name))
+                status["device"] = prep.result[0]
             return {
                 "detector_name": self._detector_name,
                 "camera_name": self._camera_name,
                 "label": self._label,
                 "confidence_threshold": self._confidence_threshold,
                 "model_name": SAM3_MODEL_ID,
-                "device": self._device,
                 "depth_threshold_mm": float(self._depth_threshold_mm),
                 "min_points": float(self._min_points),
-                **runtime_info(),
+                "backend": self._choice.name,
+                "backend_source": self._choice.source,
+                **status,
             }
         return {"error": f"unknown command: {cmd}"}
 

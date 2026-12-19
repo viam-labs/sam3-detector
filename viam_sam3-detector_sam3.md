@@ -29,6 +29,7 @@ On CUDA the module also runs SAM3's video predictor over a sliding window of rec
 | `initial_point_y` | int | Optional | Extra positive point prompt (pixels). Must be paired with `initial_point_x`. |
 | `propagation_interval` | int | Optional | Re-run SAM3 video propagation every N frames (CUDA path). Default: `1`. |
 | `max_frames` | int | Optional | Maximum frames to keep in the sliding window. Default: `300`. |
+| `backend` | string | Optional | `onnx` (default) or `torch`. `torch` needs `HF_TOKEN` in the module environment and enables CUDA video tracking. Changing it reinstalls and reloads in the background. |
 
 ### Example Configuration
 
@@ -100,4 +101,6 @@ Clears all buffered frames and cached detections.
 }
 ```
 
-Returns: `total_frames_received`, `window_size`, `max_frames`, `detections_cached`, `device`, `model_name`, `label`, `confidence_threshold`, `use_video`, `propagation_interval`, plus `torch_version` and `torch_gpu_support`.
+Returns: `total_frames_received`, `window_size`, `max_frames`, `detections_cached`, `device`, `model_name`, `label`, `confidence_threshold`, `use_video`, `propagation_interval`, plus the preparation fields and runtime info.
+
+The state fields below are reported while the backend is still preparing, so check `status` after the first start or after changing `backend`: `state` (`installing`, `downloading weights`, `loading`, `ready` or `failed`), `error`, `backend` and `backend_source` (`attribute`, `env` or `default`). Detections raise a "still preparing" error until `state` is `ready`; the runtime fields (`onnxruntime_version` and `providers`, or `torch_version` and `torch_gpu_support`) appear once it is.

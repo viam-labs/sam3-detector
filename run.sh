@@ -3,6 +3,7 @@
 # `viam module reload` on the robot uses .venv after ./setup.sh.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SAM3_ROOT="$SCRIPT_DIR"
+export SAM3_ROOT
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/load_hf_env.sh"
 
