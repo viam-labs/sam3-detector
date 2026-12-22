@@ -91,9 +91,7 @@ def test_both_services_share_one_warm_thread(monkeypatch):
     b = _segments(monkeypatch, threads)
 
     async def both():
-        return await asyncio.gather(
-            a.get_detections(object()), b.get_detections(object()), a.get_detections(object())
-        )
+        return await asyncio.gather(a.get_detections(object()), b.get_detections(object()), a.get_detections(object()))
 
     start = time.monotonic()
     _ticks_during(both)
@@ -112,9 +110,7 @@ def test_set_label_waits_on_the_worker_not_the_loop(monkeypatch):
     async def detect_then_relabel():
         detect = asyncio.create_task(inst.get_detections(object()))
         await asyncio.sleep(0)  # let the detection reach the worker first
-        return await asyncio.gather(
-            detect, inst.do_command({"command": "set_label", "label": "bowl"})
-        )
+        return await asyncio.gather(detect, inst.do_command({"command": "set_label", "label": "bowl"}))
 
     _, ticks = _ticks_during(detect_then_relabel)
     assert ticks >= 5

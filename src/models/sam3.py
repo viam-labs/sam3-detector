@@ -18,8 +18,6 @@ from typing import ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 if os.path.exists("/opt/rocm") and "HSA_OVERRIDE_GFX_VERSION" not in os.environ:
     os.environ["HSA_OVERRIDE_GFX_VERSION"] = "10.3.0"
 
-import models.tqdm_silence  # noqa: F401  — silence tqdm before SAM3 imports it
-
 import numpy as np
 from PIL import Image as PILImage
 from typing_extensions import Self
@@ -35,15 +33,16 @@ from viam.resource.types import Model, ModelFamily
 from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
+import models.tqdm_silence  # noqa: F401  — silence tqdm before SAM3 imports it
 from models.accelerator import accelerator_guard, is_fatal_accelerator_error
 from models.boxes import RawDetection, detections_from_processor_state, detections_from_video_outputs
 from models.common import (
     SAM3_MODEL_ID,
     numpy_to_pil,
     run_inference,
+    runtime_info,
     sam3_amp_context,
     select_device,
-    runtime_info,
     viam_image_to_numpy,
     warm_up_inference,
 )
@@ -92,9 +91,7 @@ class Sam3(Vision, EasyResource):
     _lock: threading.Lock
 
     @classmethod
-    def new(
-        cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
-    ) -> Self:
+    def new(cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> Self:
         instance = super().new(config, dependencies)
         instance._lock = threading.Lock()
         instance._detections = {}
@@ -120,24 +117,18 @@ class Sam3(Vision, EasyResource):
                 LOGGER.info("SAM3 video predictor loaded (text-prompt tracking)")
             except Exception as err:
                 LOGGER.warning(
-                    f"SAM3 video predictor failed to load ({err}); "
-                    f"falling back to per-frame image detection"
+                    f"SAM3 video predictor failed to load ({err}); falling back to per-frame image detection"
                 )
                 instance._use_video = False
                 instance._video_predictor = None
         else:
-            LOGGER.info(
-                f"SAM3 per-frame image detector loaded on {instance._device} "
-                f"(video tracking requires CUDA)"
-            )
+            LOGGER.info(f"SAM3 per-frame image detector loaded on {instance._device} (video tracking requires CUDA)")
         # After both models load, so warm-up GPU work does not overlap the
         # video predictor load.
         warm_up_inference(instance._warm_up, "the SAM3 image model")
         return instance
 
-    def reconfigure(
-        self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
-    ) -> None:
+    def reconfigure(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> None:
         """Swap in new dependency clients and keep the loaded SAM3 weights.
 
         viam-server calls this when the camera (or any other dependency)
@@ -146,14 +137,9 @@ class Sam3(Vision, EasyResource):
         """
         self._apply_config(config, dependencies)
         self._reset_tracking_state()
-        LOGGER.info(
-            f"Reconfigured {self.name} with camera {self._camera_name!r} "
-            f"without reloading the SAM3 model"
-        )
+        LOGGER.info(f"Reconfigured {self.name} with camera {self._camera_name!r} without reloading the SAM3 model")
 
-    def _apply_config(
-        self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
-    ) -> None:
+    def _apply_config(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> None:
         attrs = config.attributes.fields
         camera_name = attrs["camera_name"].string_value
         camera = dependencies[Camera.get_resource_name(camera_name)]
@@ -208,9 +194,7 @@ class Sam3(Vision, EasyResource):
             self._frame_dir = tempfile.mkdtemp(prefix="sam3_frames_")
 
     @classmethod
-    def validate_config(
-        cls, config: ComponentConfig
-    ) -> Tuple[Sequence[str], Sequence[str]]:
+    def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
         attrs = config.attributes.fields
         if "camera_name" not in attrs or not attrs["camera_name"].string_value:
             raise ValueError("camera_name is required")
@@ -222,9 +206,7 @@ class Sam3(Vision, EasyResource):
         has_x = "initial_point_x" in attrs
         has_y = "initial_point_y" in attrs
         if has_x != has_y:
-            raise ValueError(
-                "Must provide both initial_point_x and initial_point_y, or neither"
-            )
+            raise ValueError("Must provide both initial_point_x and initial_point_y, or neither")
         return [attrs["camera_name"].string_value], []
 
     def _save_frame(self, image_np: np.ndarray) -> int:
@@ -265,9 +247,7 @@ class Sam3(Vision, EasyResource):
             with sam3_amp_context(self._device):
                 state = self._processor.set_image(pil)
                 state = self._processor.set_text_prompt(self._label, state)
-            raw = detections_from_processor_state(
-                state, self._label, min_score=self._confidence_threshold
-            )
+            raw = detections_from_processor_state(state, self._label, min_score=self._confidence_threshold)
         return [_to_viam(d) for d in raw]
 
     def _run_image_propagation(self, image_np: np.ndarray, frame_idx: int) -> List[Detection]:
@@ -320,9 +300,7 @@ class Sam3(Vision, EasyResource):
             predictor.handle_request(prompt)
 
             self._detections = {}
-            for streamed in predictor.handle_stream_request(
-                dict(type="propagate_in_video", session_id=session_id)
-            ):
+            for streamed in predictor.handle_stream_request(dict(type="propagate_in_video", session_id=session_id)):
                 local_idx = streamed["frame_index"]
                 raw = detections_from_video_outputs(
                     streamed["outputs"],
@@ -351,9 +329,7 @@ class Sam3(Vision, EasyResource):
                 except Exception as err:
                     if is_fatal_accelerator_error(err):
                         raise
-                    LOGGER.warning(
-                        f"Video propagation failed ({err}); using per-frame image detection"
-                    )
+                    LOGGER.warning(f"Video propagation failed ({err}); using per-frame image detection")
                     return self._run_image_propagation(image_np, frame_idx)
             dets = self._detections.get(frame_idx)
             if dets is not None:
@@ -402,10 +378,7 @@ class Sam3(Vision, EasyResource):
         timeout: Optional[float] = None,
     ) -> CaptureAllResult:
         if camera_name not in (self._camera_name, ""):
-            raise ValueError(
-                f"Camera name '{camera_name}' does not match "
-                f"configured camera '{self._camera_name}'."
-            )
+            raise ValueError(f"Camera name '{camera_name}' does not match configured camera '{self._camera_name}'.")
 
         result = CaptureAllResult()
         images, _ = await self._camera.get_images()
@@ -415,9 +388,7 @@ class Sam3(Vision, EasyResource):
         if return_image:
             result.image = images[0]
         if return_detections:
-            result.detections = await self.get_detections(
-                images[0], extra=extra, timeout=timeout
-            )
+            result.detections = await self.get_detections(images[0], extra=extra, timeout=timeout)
         return result
 
     async def get_classifications_from_camera(
