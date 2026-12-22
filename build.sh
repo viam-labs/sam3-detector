@@ -49,7 +49,7 @@ if [ "$PACKAGE" = "source" ]; then
     tar --exclude='__pycache__' --exclude='*.pyc' -czf module.tar.gz \
         meta.json run.sh start first_run.sh load_hf_env.sh \
         setup.sh detect_target.sh download_checkpoint.sh login_hf.sh \
-        requirements.txt pyproject.toml .python-version \
+        requirements.txt requirements-onnx.txt pyproject.toml .python-version \
         src \
         viam_sam3-detector_sam3.md viam_sam3-detector_sam3-segments.md \
         $extra
@@ -68,7 +68,8 @@ export SAM2_BUILD_TARGET="$SAM3_BUILD_TARGET"
 echo "Building PyInstaller bundle for target: $SAM3_BUILD_TARGET"
 
 # Ensure dependencies are installed (creates venv, installs correct torch).
-./setup.sh
+# PyInstaller bundles are torch-only; ignore SAM3_BACKEND here.
+SAM3_BACKEND= ./setup.sh
 
 # Use the venv python directly — never uv run/uv sync, which would
 # re-resolve torch from PyPI and overwrite the GPU-enabled version.

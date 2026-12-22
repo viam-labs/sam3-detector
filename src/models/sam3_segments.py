@@ -42,13 +42,13 @@ from viam.rpc.dial import DialOptions
 from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
-from models.boxes import RawDetection, detections_from_processor_state
+from models.boxes import RawDetection, as_numpy, detections_from_processor_state
 from models.common import (
     SAM3_MODEL_ID,
     numpy_to_pil,
     sam3_amp_context,
     select_device,
-    torch_build_info,
+    runtime_info,
     viam_image_to_numpy,
 )
 from models.loader import load_image_processor
@@ -287,23 +287,18 @@ class Sam3Segments(Vision, EasyResource):
         dets = detections_from_processor_state(
             state, self._label, min_score=self._confidence_threshold
         )
-        masks_t = state.get("masks")
+        # as_numpy handles torch tensors (incl. bf16) and plain arrays alike.
+        arr = as_numpy(state.get("masks"))
+        if arr is not None and arr.ndim == 2:
+            arr = arr[None, ...]
         masks: List[np.ndarray] = []
-        if masks_t is not None:
-            import torch
-
-            if isinstance(masks_t, torch.Tensor):
-                arr = masks_t.detach().float().cpu().numpy()
+        for d in dets:
+            # Filtering can drop boxes: object_id is the box's index in state.
+            i = d.object_id
+            if arr is not None and i is not None and i < len(arr):
+                masks.append(np.squeeze(arr[i]).astype(bool))
             else:
-                arr = np.asarray(masks_t)
-            if arr.ndim == 2:
-                arr = arr[None, ...]
-            for i in range(len(dets)):
-                if i < len(arr):
-                    masks.append(np.squeeze(arr[i]).astype(bool))
-        # If mask count drifted, derive from boxes via empty skip.
-        while len(masks) < len(dets):
-            masks.append(np.zeros(color_np.shape[:2], dtype=bool))
+                masks.append(np.zeros(color_np.shape[:2], dtype=bool))
         return dets, masks
 
     async def _maybe_filter_with_upstream(
@@ -633,7 +628,7 @@ class Sam3Segments(Vision, EasyResource):
                 "device": self._device,
                 "depth_threshold_mm": float(self._depth_threshold_mm),
                 "min_points": float(self._min_points),
-                **torch_build_info(),
+                **runtime_info(),
             }
         return {"error": f"unknown command: {cmd}"}
 
