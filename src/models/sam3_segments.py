@@ -14,6 +14,10 @@ import struct
 import threading
 from typing import ClassVar, List, Mapping, Optional, Sequence, Tuple
 
+import models.tqdm_silence  # noqa: F401  — before huggingface_hub / SAM3
+
+# isort: split
+
 import numpy as np
 from PIL import Image as PILImage
 from typing_extensions import Self
@@ -31,7 +35,7 @@ from viam.proto.common import (
     ResourceName,
     Vector3,
 )
-from viam.proto.service.vision import Classification, Detection, GetPropertiesResponse
+from viam.proto.service.vision import Classification, Detection, Detection3D, GetPropertiesResponse
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
@@ -40,7 +44,6 @@ from viam.rpc.dial import DialOptions
 from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
-import models.tqdm_silence  # noqa: F401  — before huggingface_hub / SAM3
 from models.accelerator import accelerator_guard
 from models.boxes import RawDetection, as_numpy, detections_from_processor_state
 from models.common import (
@@ -599,6 +602,9 @@ class Sam3Segments(Vision, EasyResource):
         self, image: ViamImage, count: int, *, extra=None, timeout=None
     ) -> List[Classification]:
         raise NotImplementedError("classifications not supported")
+
+    async def get_detections_3d(self, camera_name: str, *, extra=None, timeout=None) -> List[Detection3D]:
+        raise NotImplementedError("3D detections not supported")
 
     async def get_properties(self, *, extra=None, timeout=None) -> Vision.Properties:
         return GetPropertiesResponse(
