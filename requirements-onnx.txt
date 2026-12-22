@@ -1,0 +1,13 @@
+# Dependencies for SAM3_BACKEND=onnx: SAM3 on ONNX Runtime via osam.
+# No torch, no sam3 package, no Hugging Face token.
+viam-sdk==0.83.0
+typing-extensions
+numpy>=1.26,<2
+pillow
+opencv-python-headless
+psutil
+tqdm
+osam[gpu]>=0.12.2,<0.13 ; sys_platform == "linux" and platform_machine == "x86_64"
+osam[cpu]>=0.12.2,<0.13 ; sys_platform != "linux" or platform_machine != "x86_64"
+# Validated on an L4 (driver 580): CUDA 13 build, needs driver >= 580.65.06.
+onnxruntime-gpu==1.32.0 ; sys_platform == "linux" and platform_machine == "x86_64"
