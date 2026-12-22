@@ -73,10 +73,19 @@ EOF2
     chmod +x start
 }
 
+# `uv venv` writes bin/python before pyvenv.cfg, so a python alone may be left
+# over from an interrupted run. In VIAM_MODULE_DATA the module only ever runs
+# from a venv marked ready, so anything unmarked there is safe to start over;
+# a checkout's .venv may be the developer's own.
+venv_usable() {
+    [ -x "$VENV/bin/python" ] && [ -f "$VENV/pyvenv.cfg" ] || return 1
+    [ -f "$VENV_READY" ] || [ -z "${VIAM_MODULE_DATA:-}" ]
+}
+
 setup_base() {
     # Never recreate a working venv: a backend install runs while the module is
     # up and has the venv's packages loaded.
-    if [ ! -x "$VENV/bin/python" ]; then
+    if ! venv_usable; then
         echo "Creating virtual environment in $VENV..."
         rm -rf "$VENV"
         mkdir -p "$DATA_DIR"

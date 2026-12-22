@@ -33,12 +33,23 @@ if [ ! -x "$VENV/bin/python" ] || [ ! -f "$VENV_READY" ]; then
     sh "$SCRIPT_DIR/setup.sh" base || { echo "sam3-detector: setup.sh base failed" >&2; exit 1; }
 fi
 
-# viam-server stops the previous version before starting this one, so venvs for
-# other dependency sets are unused now. They can be several GB each.
+# Retire the venv the previous version ran from (several GB): viam-server stopped
+# that version before starting this one. Only that one: another venv here may
+# belong to a newer version whose first_run.sh is still going, because
+# viam-server can restart a crashed module meanwhile.
 if [ -n "${VIAM_MODULE_DATA:-}" ]; then
-    for old in "$DATA_DIR"/venv-*; do
-        [ "$old" = "$VENV" ] || rm -rf "$old"
-    done
+    active="$(cat "$DATA_DIR/.active-venv" 2>/dev/null)"
+    if [ "$active" != "${VENV##*/}" ]; then
+        case "$active" in
+            */*) ;;
+            venv-*)
+                # Unmark first: an interrupted delete must not look usable.
+                rm -f "$DATA_DIR/$active/.base-ready"
+                rm -rf "${DATA_DIR:?}/$active"
+                ;;
+        esac
+        printf '%s\n' "${VENV##*/}" > "$DATA_DIR/.active-venv"
+    fi
 fi
 
 if [ -x "$VENV/bin/python" ]; then

@@ -59,7 +59,7 @@ If the tree is **already** on the robot (skip the cloud builder):
 ```bash
 cd ~/viam/sam3-detector
 ./login_hf.sh && ./download_checkpoint.sh   # torch backend only; skip if HF_TOKEN is set on the module
-viam module reload-local --part-id=<part-id> --no-build
+viam module reload-local --local --part-id=<part-id>   # runs this checkout directly
 ```
 
 Or add a **local** module whose executable is `~/viam/sam3-detector/run.sh`

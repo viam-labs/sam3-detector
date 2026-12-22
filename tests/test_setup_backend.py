@@ -4,6 +4,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,7 @@ FAKE_UV = """#!/bin/sh
 echo "$*" >> "$PWD/uv.log"
 case "$1" in
   --version) echo "uv 0.9.0" ;;
-  venv) for v; do :; done; mkdir -p "$v/bin" && printf '#!/bin/sh\\necho "STARTED $0 $*"\\n' > "$v/bin/python" && chmod +x "$v/bin/python" ;;
+  venv) for v; do :; done; mkdir -p "$v/bin" && printf '#!/bin/sh\\necho "STARTED $0 $*"\\n' > "$v/bin/python" && chmod +x "$v/bin/python"; touch "$v/pyvenv.cfg" ;;
   pip)
     if [ -n "$FAKE_UV_INSTALL_FAIL" ]; then exit 1; fi
     if [ "$2" = "freeze" ]; then [ -z "$FAKE_UV_FREEZE_FAIL" ] || exit 1; printf 'numpy==1.26.4\\nPillow==11.0.0\\nosam==0.12.2\\n'; fi
@@ -153,7 +154,7 @@ def test_run_rebuilds_missing_or_half_built_venv(module_dir, data_dir):
 
 def test_new_dependencies_get_a_new_venv_and_run_removes_the_old(module_dir, data_dir):
     env = {"VIAM_MODULE_DATA": str(data_dir)}
-    setup(module_dir, "base", **env)
+    run_script(module_dir, "run.sh", **env)
     (old,) = venvs(data_dir)
     (data_dir / "checkpoints").mkdir()
     with (module_dir / "requirements-onnx.txt").open("a") as fh:
@@ -164,6 +165,93 @@ def test_new_dependencies_get_a_new_venv_and_run_removes_the_old(module_dir, dat
     (new,) = venvs(data_dir)
     assert new != old
     assert (data_dir / "checkpoints").is_dir()
+
+
+def test_python_without_pyvenv_cfg_is_recreated(module_dir, data_dir):
+    """`uv venv` writes bin/python first; a kill there must not wedge every start."""
+    env = {"VIAM_MODULE_DATA": str(data_dir)}
+    setup(module_dir, "base", **env)
+    (venv,) = venvs(data_dir)
+    (venv / ".base-ready").unlink()
+    (venv / "pyvenv.cfg").unlink()
+    for _ in range(2):
+        assert "STARTED" in run_script(module_dir, "run.sh", **env).stdout
+        assert (venv / "pyvenv.cfg").exists()
+    assert uv_log(module_dir).count("venv --python") == 2
+
+
+def test_old_version_restarting_keeps_the_venv_being_installed(module_dir, data_dir):
+    env = {"VIAM_MODULE_DATA": str(data_dir)}
+    run_script(module_dir, "run.sh", **env)  # version A is active
+    (a,) = venvs(data_dir)
+    requirements = module_dir / "requirements-onnx.txt"
+    original = requirements.read_text()
+    requirements.write_text(original + "# B\n")
+    setup(module_dir, "base", **env)  # B's first_run.sh
+    (data_dir / "venv-notes").mkdir()
+    requirements.write_text(original)
+    run_script(module_dir, "run.sh", **env)  # A crashed and restarts
+    assert len(venvs(data_dir)) == 3
+    requirements.write_text(original + "# B\n")
+    run_script(module_dir, "run.sh", **env)  # B takes over
+    assert not a.exists()
+    assert (data_dir / "venv-notes").is_dir()
+    assert len(venvs(data_dir)) == 2
+
+
+def test_build_target_gets_its_own_venv(module_dir, data_dir):
+    for target in ("linux-cpu", "linux-cuda", "linux-cpu"):
+        setup(module_dir, "base", VIAM_MODULE_DATA=str(data_dir), SAM3_BUILD_TARGET=target)
+    assert len(venvs(data_dir)) == 2
+
+
+FAKE_HUB = """
+import os, shutil
+def whoami(): return "me"
+def hf_hub_download(repo, name, token=None): return os.environ["FAKE_WEIGHTS"]
+_replace, _copy = os.replace, shutil.copy
+def replace(src, dst):
+    # Another process starts its own download just before this one publishes.
+    with open(dst + ".tmp", "w") as fh: fh.write("cut")
+    _replace(src, dst)
+def copy(src, dst):
+    if os.environ.get("FAKE_COPY_FAIL"):
+        with open(dst, "w") as fh: fh.write("cut")
+        raise OSError("disk full")
+    return _copy(src, dst)
+os.replace, shutil.copy = replace, copy
+"""
+
+
+def test_download_publishes_only_its_own_complete_copy(module_dir, data_dir):
+    shutil.copy(ROOT / "download_checkpoint.sh", module_dir)
+    hub = module_dir / "fake/huggingface_hub"
+    hub.mkdir(parents=True)
+    (hub / "__init__.py").write_text(FAKE_HUB)
+    (hub / "errors.py").write_text("class LocalTokenNotFoundError(Exception): pass\n")
+    weights = module_dir / "weights"
+    weights.write_text("complete")
+    env = {
+        "VIAM_MODULE_DATA": str(data_dir),
+        "FAKE_WEIGHTS": str(weights),
+        "PYTHONPATH": str(module_dir / "fake"),
+        "HF_TOKEN": "x",
+    }
+    setup(module_dir, "base", **env)
+    (venv,) = venvs(data_dir)
+    (venv / "bin/python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    checkpoints = data_dir / "checkpoints"
+
+    failed = run_script(module_dir, "download_checkpoint.sh", check=False, FAKE_COPY_FAIL="1", **env)
+    assert "disk full" in failed.stderr
+    assert list(checkpoints.iterdir()) == []
+
+    stale = checkpoints / "sam3.pt.killed.tmp"
+    stale.touch()
+    os.utime(stale, (0, 0))
+    run_script(module_dir, "download_checkpoint.sh", **env)
+    assert (checkpoints / "sam3.pt").read_text() == "complete"
+    assert not stale.exists()
 
 
 def test_run_without_module_data_uses_the_checkout(module_dir, data_dir):

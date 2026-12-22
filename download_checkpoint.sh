@@ -63,8 +63,11 @@ EOF
 
 echo "Downloading facebook/sam3 (sam3.pt). This is several GB."
 "$PYTHON" - <<'EOF'
+import glob
 import os
 import shutil
+import tempfile
+import time
 
 from huggingface_hub import hf_hub_download
 
@@ -75,8 +78,19 @@ os.makedirs(ckpt_dir, exist_ok=True)
 hf_hub_download(repo, cfg, token=token)
 src = hf_hub_download(repo, ckpt, token=token)
 dest = os.path.join(ckpt_dir, ckpt)
-# Rename into place: an interrupted copy must not leave a truncated sam3.pt.
-shutil.copy(src, dest + ".tmp")
-os.replace(dest + ".tmp", dest)
+# A killed copy leaves its temporary file; writers still going touch theirs.
+for stale in glob.glob(os.path.join(glob.escape(ckpt_dir), ckpt + ".*.tmp")):
+    if time.time() - os.path.getmtime(stale) > 3600:
+        os.remove(stale)
+# Rename into place, from a file of this process's own: neither an interrupted
+# copy nor another download may leave a truncated sam3.pt.
+fd, tmp = tempfile.mkstemp(dir=ckpt_dir, prefix=ckpt + ".", suffix=".tmp")
+os.close(fd)
+try:
+    shutil.copy(src, tmp)
+    os.replace(tmp, dest)
+except BaseException:
+    os.remove(tmp)
+    raise
 print(f"Ready: {dest}")
 EOF
