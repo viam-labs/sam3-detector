@@ -18,6 +18,7 @@ from viam.logging import getLogger
 
 from models.accelerator import accelerator_guard
 from models.common import (
+    backend,
     resolve_checkpoint_path,
     sam3_amp_context,
     select_device,
@@ -60,11 +61,17 @@ def _shared_image_model(device: str):
 
 
 def load_image_processor(device: str, confidence_threshold: float = 0.5):
-    """Build a Sam3Processor on `device` around the shared SAM3 image model.
+    """Build a Sam3Processor on `device` around the shared SAM3 image model, or
+    an OsamProcessor (ONNX Runtime via osam) when SAM3_BACKEND=onnx.
 
     The processor is per resource because it holds that resource's confidence
     threshold. Only the weights behind it are shared.
     """
+    if backend() == "onnx":
+        from models.onnx_processor import OsamProcessor, get_client
+
+        return OsamProcessor(get_client(device), confidence_threshold=confidence_threshold)
+
     from sam3.model.sam3_image_processor import Sam3Processor
 
     with accelerator_guard():
@@ -192,7 +199,7 @@ def video_predictor_supported(device: str) -> bool:
     offloaded. We enable the video path on CUDA; image-processor fallback
     everywhere else (including MPS).
     """
-    return device == "cuda"
+    return device == "cuda" and backend() == "torch"
 
 
 # Re-export so callers can `from models.loader import select_device`.

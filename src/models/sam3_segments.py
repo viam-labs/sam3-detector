@@ -43,14 +43,16 @@ from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
 from models.accelerator import accelerator_guard
-from models.boxes import RawDetection, detections_from_processor_state
+from models.boxes import RawDetection, as_numpy, detections_from_processor_state
 from models.common import (
     SAM3_MODEL_ID,
     numpy_to_pil,
+    run_inference,
     sam3_amp_context,
     select_device,
-    torch_build_info,
+    runtime_info,
     viam_image_to_numpy,
+    warm_up_inference,
 )
 from models.loader import load_image_processor
 from spatialmath import transform_points_with_pose
@@ -177,6 +179,10 @@ class Sam3Segments(Vision, EasyResource):
             instance._device, confidence_threshold=instance._confidence_threshold
         )
         LOGGER.info("SAM3 ImageProcessor loaded")
+        warm_up_inference(
+            lambda: instance._sam3_text_prompt(np.zeros((480, 640, 3), dtype=np.uint8)),
+            "the SAM3 image model",
+        )
         instance._robot_client = None
         return instance
 
@@ -280,34 +286,29 @@ class Sam3Segments(Vision, EasyResource):
     def _sam3_text_prompt(self, color_np: np.ndarray) -> Tuple[List[RawDetection], List[np.ndarray]]:
         """Run SAM3 text prompt. Returns (detections, binary masks aligned 1:1)."""
         pil = numpy_to_pil(color_np)
-        arr = None
         with self._lock, accelerator_guard():
             with sam3_amp_context(self._device):
                 state = self._processor.set_image(pil)
                 state = self._processor.set_text_prompt(self._label, state)
 
+            # Read back inside the guard: CUDA reports a kernel fault at the
+            # copy to the CPU, not at the forward pass that caused it.
             dets = detections_from_processor_state(
                 state, self._label, min_score=self._confidence_threshold
             )
-            masks_t = state.get("masks")
-            if masks_t is not None:
-                import torch
+            # as_numpy handles torch tensors (incl. bf16) and plain arrays alike.
+            arr = as_numpy(state.get("masks"))
 
-                if isinstance(masks_t, torch.Tensor):
-                    arr = masks_t.detach().float().cpu().numpy()
-                else:
-                    arr = np.asarray(masks_t)
-
+        if arr is not None and arr.ndim == 2:
+            arr = arr[None, ...]
         masks: List[np.ndarray] = []
-        if arr is not None:
-            if arr.ndim == 2:
-                arr = arr[None, ...]
-            for i in range(len(dets)):
-                if i < len(arr):
-                    masks.append(np.squeeze(arr[i]).astype(bool))
-        # If mask count drifted, derive from boxes via empty skip.
-        while len(masks) < len(dets):
-            masks.append(np.zeros(color_np.shape[:2], dtype=bool))
+        for d in dets:
+            # Filtering can drop boxes: object_id is the box's index in state.
+            i = d.object_id
+            if arr is not None and i is not None and i < len(arr):
+                masks.append(np.squeeze(arr[i]).astype(bool))
+            else:
+                masks.append(np.zeros(color_np.shape[:2], dtype=bool))
         return dets, masks
 
     async def _maybe_filter_with_upstream(
@@ -457,9 +458,12 @@ class Sam3Segments(Vision, EasyResource):
             return points_mm, self._camera_name
 
     async def _prompt_image(self, image: ViamImage) -> Tuple[List[RawDetection], List[np.ndarray]]:
-        color_np = viam_image_to_numpy(image)
-        dets, masks = self._sam3_text_prompt(color_np)
+        dets, masks = await run_inference(self._decode_and_prompt, image)
         return await self._maybe_filter_with_upstream(image, dets, masks)
+
+    def _decode_and_prompt(self, image: ViamImage) -> Tuple[List[RawDetection], List[np.ndarray]]:
+        """Runs on the inference thread."""
+        return self._sam3_text_prompt(viam_image_to_numpy(image))
 
     async def get_object_point_clouds(
         self,
@@ -611,6 +615,10 @@ class Sam3Segments(Vision, EasyResource):
             self._robot_client = None
         LOGGER.info("Sam3Segments shut down")
 
+    def _set_label(self, label: str) -> None:
+        with self._lock:
+            self._label = label
+
     async def do_command(
         self,
         command: Mapping[str, ValueTypes],
@@ -623,8 +631,7 @@ class Sam3Segments(Vision, EasyResource):
             label = str(command.get("label", "")).strip()
             if not label:
                 return {"error": "label is required, e.g. 'stemless wine glass'"}
-            with self._lock:
-                self._label = label
+            await run_inference(self._set_label, label)
             LOGGER.info(f"Text prompt set to {label!r}")
             return {"status": f"label set to {label!r}"}
         if cmd == "status":
@@ -637,7 +644,7 @@ class Sam3Segments(Vision, EasyResource):
                 "device": self._device,
                 "depth_threshold_mm": float(self._depth_threshold_mm),
                 "min_points": float(self._min_points),
-                **torch_build_info(),
+                **runtime_info(),
             }
         return {"error": f"unknown command: {cmd}"}
 

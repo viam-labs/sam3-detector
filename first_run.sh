@@ -30,6 +30,16 @@ else
     ./setup.sh
 fi
 
+SAM3_BACKEND_NORM="$(printf '%s' "${SAM3_BACKEND:-torch}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+if [ "$SAM3_BACKEND_NORM" = "onnx" ]; then
+    # Same device rule as the runtime, so the files pulled (fp16 on cuda,
+    # fp32 on cpu) are the ones the module loads at startup.
+    DEVICE="$(PYTHONPATH=src .venv/bin/python -c 'from models.common import onnx_device; print(onnx_device())')"
+    echo "Pulling SAM3 ONNX weights for device: $DEVICE (no HF_TOKEN needed)"
+    .venv/bin/osam pull sam3 --device "$DEVICE"
+    exit 0
+fi
+
 if [ -f checkpoints/sam3.pt ]; then
     echo "Checkpoint already present: checkpoints/sam3.pt"
     exit 0

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import sys
-from typing import Dict, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Dict, Optional, TypeVar
 
 import numpy as np
 from PIL import Image as PILImage
@@ -15,6 +17,40 @@ from viam.media.video import ViamImage
 from models.boxes import mask_to_bbox  # noqa: F401  — re-exported
 
 LOGGER = getLogger(__name__)
+
+T = TypeVar("T")
+
+# One worker for all model work in the module process, shared by both services:
+# - the event loop stays free (other RPCs, status, the other service) while a
+#   frame is inferred;
+# - calls reuse one warm thread. CUDA runtimes keep per-thread state (cuBLAS /
+#   cuDNN handles, streams), so a rotating pool thread would pay that setup and
+#   memory again;
+# - calls queue instead of running models concurrently on one GPU.
+_INFERENCE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sam3-inference")
+
+
+async def run_inference(fn: Callable[..., T], *args) -> T:
+    """Run fn(*args) on the module's inference thread."""
+    return await asyncio.get_running_loop().run_in_executor(_INFERENCE_EXECUTOR, fn, *args)
+
+
+def warm_up_inference(fn: Callable[[], object], what: str) -> None:
+    """Queue fn on the inference thread without waiting for it.
+
+    The first call on a thread pays one-time setup (CUDA kernels, cuDNN
+    autotuning): seconds on a GPU. Queued at load, real calls either find a
+    warm thread or wait behind the warm-up instead of paying for it themselves.
+    """
+
+    def run() -> None:
+        try:
+            fn()
+            LOGGER.debug(f"Warmed up {what} on the inference thread")
+        except Exception as err:  # a failed warm-up must not break the service
+            LOGGER.warning(f"Warm-up of {what} failed ({err}); the first call will be slower")
+
+    _INFERENCE_EXECUTOR.submit(run)
 
 # Official SAM 3 checkpoint. SAM 3.1 multiplex is a separate (incompatible)
 # weight file; this module targets the public `facebook/sam3` image + video
@@ -122,6 +158,53 @@ def torch_build_info() -> Dict[str, str]:
     return {"torch_version": torch.__version__, "torch_gpu_support": gpu_support}
 
 
+def backend() -> str:
+    """Inference backend from SAM3_BACKEND: "onnx" or (default) "torch".
+
+    An env var, not a service attribute: setup.sh and first_run.sh read it
+    before any service config exists.
+    """
+    if os.environ.get("SAM3_BACKEND", "").strip().lower() == "onnx":
+        return "onnx"
+    return "torch"
+
+
+def onnx_device() -> str:
+    """The ONNX device rule, shared by first_run.sh (weight pull) and runtime.
+
+    onnxruntime-gpu lists CUDAExecutionProvider even on hosts with no NVIDIA
+    GPU or driver, so also require the driver's control device node.
+    """
+    import onnxruntime  # lazy: the torch venv has no onnxruntime
+
+    if "CUDAExecutionProvider" in onnxruntime.get_available_providers() and os.path.exists(
+        "/dev/nvidiactl"
+    ):
+        return "cuda"
+    return "cpu"
+
+
+def runtime_info() -> Dict[str, str]:
+    """Backend details for do_command status."""
+    if backend() != "onnx":
+        return {"backend": "torch", **torch_build_info()}
+    import importlib.metadata
+
+    import onnxruntime
+
+    try:
+        osam_version = importlib.metadata.version("osam")
+    except importlib.metadata.PackageNotFoundError:
+        osam_version = "not installed"
+    return {
+        "backend": "onnx",
+        "model_name": "osam:sam3",
+        "onnxruntime_version": onnxruntime.__version__,
+        "providers": ",".join(onnxruntime.get_available_providers()),
+        "osam_version": osam_version,
+    }
+
+
 def _cpu_fallback_reason() -> str:
     """Explain why no GPU was selected, distinguishing a CPU-only build from a
     GPU-capable build that could not reach a device."""
@@ -170,6 +253,17 @@ def _accelerator_init_error() -> Optional[str]:
 
 def select_device() -> str:
     """Pick cuda, mps, or cpu. Logs the choice (warning on CPU fallback)."""
+    if backend() == "onnx":
+        device = onnx_device()
+        if device == "cuda":
+            LOGGER.info("Using GPU via onnxruntime CUDAExecutionProvider")
+        else:
+            LOGGER.warning(
+                "Falling back to CPU inference — onnxruntime has no "
+                "CUDAExecutionProvider or no NVIDIA device (/dev/nvidiactl) is present"
+            )
+        return device
+
     import torch
 
     build = torch_build_info()
@@ -199,6 +293,9 @@ def sam3_amp_context(device: str):
     Meta's image demos wrap `set_image` / `set_text_prompt` the same way.
     """
     from contextlib import nullcontext
+
+    if backend() == "onnx":
+        return nullcontext()
 
     import torch
 

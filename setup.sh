@@ -58,10 +58,43 @@ echo "Build target: $PLATFORM"
 
 ensure_uv
 
+SAM3_BACKEND_NORM="$(printf '%s' "${SAM3_BACKEND:-torch}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+
+# uv pip install never removes packages, so a venv built for the other backend
+# would keep them (torch alone is GBs). Venvs from before the marker are torch.
+if [ -d .venv ] && [ "$(cat .venv/.sam3-backend 2>/dev/null || echo torch)" != "$SAM3_BACKEND_NORM" ]; then
+    echo "Backend changed to $SAM3_BACKEND_NORM: recreating the virtual environment..."
+    rm -rf .venv
+fi
+
 # Create venv if it doesn't exist.
 if [ ! -d .venv ]; then
     echo "Creating virtual environment..."
     uv venv --python "$PYTHON_VERSION"
+fi
+printf '%s\n' "$SAM3_BACKEND_NORM" > .venv/.sam3-backend
+
+# SAM3_BACKEND=onnx: ONNX Runtime via osam. No torch, no sam3, no HF token.
+if [ "$SAM3_BACKEND_NORM" = "onnx" ]; then
+    echo "Installing ONNX backend dependencies (osam + onnxruntime)..."
+    ONNX_OVERRIDES=""
+    # Environment markers cannot tell a Jetson from other aarch64 boards, so
+    # swap in the CUDA 13 build here (PyPI's aarch64 wheel has Thor kernels).
+    if [ "$(uname -m)" = "aarch64" ] && [ -f /etc/nv_tegra_release ]; then
+        echo "Jetson detected: installing onnxruntime-gpu (CUDA 13)"
+        ONNX_OVERRIDES="$(mktemp)"
+        printf '%s\n' 'osam[gpu]>=0.12.2,<0.13' 'onnxruntime-gpu[cuda,cudnn]==1.32.0' > "$ONNX_OVERRIDES"
+    fi
+    uv pip install -r requirements-onnx.txt ${ONNX_OVERRIDES:+--override "$ONNX_OVERRIDES"}
+    [ -n "$ONNX_OVERRIDES" ] && rm -f "$ONNX_OVERRIDES"
+    .venv/bin/python -c "import onnxruntime as o; print(f'onnxruntime {o.__version__} providers={o.get_available_providers()}')"
+    cat > start <<'EOF2'
+#!/bin/sh
+exec "$(cd "$(dirname "$0")" && pwd)/run.sh" "$@"
+EOF2
+    chmod +x start
+    echo "Setup complete (backend: onnx)"
+    exit 0
 fi
 
 # Install PyTorch FIRST with the correct platform index. The index URL decides
