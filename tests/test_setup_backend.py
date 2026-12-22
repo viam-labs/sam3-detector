@@ -14,8 +14,9 @@ FAKE_UV = """#!/bin/sh
 echo "$*" >> "$PWD/uv.log"
 case "$1" in
   --version) echo "uv 0.9.0" ;;
-  venv) mkdir -p .venv/bin && printf '#!/bin/sh\\n' > .venv/bin/python && chmod +x .venv/bin/python ;;
+  venv) for v; do :; done; mkdir -p "$v/bin" && printf '#!/bin/sh\\necho "STARTED $0 $*"\\n' > "$v/bin/python" && chmod +x "$v/bin/python" ;;
   pip)
+    if [ -n "$FAKE_UV_INSTALL_FAIL" ]; then exit 1; fi
     if [ "$2" = "freeze" ]; then [ -z "$FAKE_UV_FREEZE_FAIL" ] || exit 1; printf 'numpy==1.26.4\\nPillow==11.0.0\\nosam==0.12.2\\n'; fi
     while [ $# -gt 0 ]; do
       if [ "$1" = "--constraint" ]; then cp "$2" "$PWD/constraints.seen"; fi
@@ -30,6 +31,9 @@ esac
 def module_dir(tmp_path):
     for name in (
         "setup.sh",
+        "run.sh",
+        "load_hf_env.sh",
+        "module_paths.sh",
         "detect_target.sh",
         "requirements-base.txt",
         "requirements-onnx.txt",
@@ -45,10 +49,14 @@ def module_dir(tmp_path):
 
 
 def setup(module_dir, mode, check=True, **extra_env):
+    return run_script(module_dir, "setup.sh", mode, check=check, **extra_env)
+
+
+def run_script(module_dir, *cmd, check=True, **extra_env):
     env = {**os.environ, "PATH": f"{module_dir / 'bin'}:{os.environ['PATH']}", **extra_env}
-    return subprocess.run(
-        ["sh", "setup.sh", mode], cwd=module_dir, env=env, check=check, capture_output=True, text=True
-    )
+    if "VIAM_MODULE_DATA" not in extra_env:
+        env.pop("VIAM_MODULE_DATA", None)
+    return subprocess.run(["sh", *cmd], cwd=module_dir, env=env, check=check, capture_output=True, text=True)
 
 
 def uv_log(module_dir):
@@ -109,3 +117,59 @@ def test_pyinstaller_build_finds_bootstrapped_uv(module_dir):
     env = {**os.environ, "HOME": str(home), "PATH": "/usr/bin:/bin", "SAM3_BUILD_TARGET": "linux-cpu"}
     subprocess.run(["sh", "build.sh", "--bundle"], cwd=module_dir, env=env, capture_output=True, text=True)
     assert "pip install pyinstaller" in uv_log(module_dir)
+
+
+@pytest.fixture
+def data_dir(module_dir, tmp_path_factory):
+    (module_dir / "src").mkdir()
+    # Not created: first_run.sh can run before viam-server makes it. The space
+    # catches unquoted paths.
+    return tmp_path_factory.mktemp("viam") / "module data"
+
+
+def venvs(data_dir):
+    return sorted(data_dir.glob("venv-*"))
+
+
+def test_module_data_holds_the_venv(module_dir, data_dir):
+    setup(module_dir, "base", VIAM_MODULE_DATA=str(data_dir))
+    setup(module_dir, "onnx", VIAM_MODULE_DATA=str(data_dir))
+    assert not (module_dir / ".venv").exists()
+    (venv,) = venvs(data_dir)
+    out = run_script(module_dir, "run.sh", "sock", VIAM_MODULE_DATA=str(data_dir)).stdout
+    assert out == f"STARTED {venv}/bin/python main.py sock\n"  # started without a rebuild
+
+
+def test_run_rebuilds_missing_or_half_built_venv(module_dir, data_dir):
+    env = {"VIAM_MODULE_DATA": str(data_dir)}
+    failed = run_script(module_dir, "run.sh", check=False, FAKE_UV_INSTALL_FAIL="1", **env)
+    assert failed.returncode == 1
+    assert "STARTED" not in failed.stdout
+    (venv,) = venvs(data_dir)
+    assert (venv / "bin/python").exists()  # half-built: python but no packages
+    assert "STARTED" in run_script(module_dir, "run.sh", **env).stdout
+    assert (venv / ".base-ready").exists()
+
+
+def test_new_dependencies_get_a_new_venv_and_run_removes_the_old(module_dir, data_dir):
+    env = {"VIAM_MODULE_DATA": str(data_dir)}
+    setup(module_dir, "base", **env)
+    (old,) = venvs(data_dir)
+    (data_dir / "checkpoints").mkdir()
+    with (module_dir / "requirements-onnx.txt").open("a") as fh:
+        fh.write("# changed\n")
+    setup(module_dir, "base", **env)
+    assert len(venvs(data_dir)) == 2  # the old version may still be running from its venv
+    run_script(module_dir, "run.sh", **env)
+    (new,) = venvs(data_dir)
+    assert new != old
+    assert (data_dir / "checkpoints").is_dir()
+
+
+def test_run_without_module_data_uses_the_checkout(module_dir, data_dir):
+    out = run_script(module_dir, "run.sh").stdout
+    assert f"STARTED {module_dir}/.venv/bin/python main.py" in out
+
+
+def test_source_tarball_ships_module_paths():
+    assert "module_paths.sh" in (ROOT / "build.sh").read_text()

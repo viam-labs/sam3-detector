@@ -1,6 +1,10 @@
 #!/bin/sh
 set -e
 cd "$(dirname "$0")"
+SAM3_ROOT="$(pwd)"
+. ./module_paths.sh
+# Tells `uv pip` which venv to use.
+export VIRTUAL_ENV="$VENV"
 
 ROCM_INDEX="https://download.pytorch.org/whl/rocm6.3"
 CUDA_INDEX="https://download.pytorch.org/whl/cu128"
@@ -70,14 +74,17 @@ EOF2
 }
 
 setup_base() {
-    # Never recreate an existing .venv: a backend install runs while the module
-    # is up and has the venv's packages loaded.
-    if [ ! -d .venv ]; then
-        echo "Creating virtual environment..."
-        uv venv --python "$PYTHON_VERSION"
+    # Never recreate a working venv: a backend install runs while the module is
+    # up and has the venv's packages loaded.
+    if [ ! -x "$VENV/bin/python" ]; then
+        echo "Creating virtual environment in $VENV..."
+        rm -rf "$VENV"
+        mkdir -p "$DATA_DIR"
+        uv venv --python "$PYTHON_VERSION" "$VENV"
     fi
     echo "Installing base dependencies..."
     uv pip install -r requirements-base.txt
+    touch "$VENV_READY"
     write_start
     echo "Setup complete (base)"
 }
@@ -117,7 +124,7 @@ setup_onnx() {
     uv pip install -r requirements-onnx.txt --constraint "$CONSTRAINTS" ${ONNX_OVERRIDES:+--override "$ONNX_OVERRIDES"}
     rm -f "$CONSTRAINTS"
     [ -n "$ONNX_OVERRIDES" ] && rm -f "$ONNX_OVERRIDES"
-    .venv/bin/python -c "import onnxruntime as o; print(f'onnxruntime {o.__version__} providers={o.get_available_providers()}')"
+    "$VENV/bin/python" -c "import onnxruntime as o; print(f'onnxruntime {o.__version__} providers={o.get_available_providers()}')"
     echo "Setup complete (backend: onnx)"
 }
 
@@ -157,7 +164,7 @@ setup_torch() {
 
     # Report what actually landed in the venv, including the GPU flavor. torch.version.cuda
     # is set for both CUDA and ROCm builds; torch.version.hip disambiguates them.
-    .venv/bin/python - <<'EOF' || echo "WARNING: torch did not import cleanly"
+    "$VENV/bin/python" - <<'EOF' || echo "WARNING: torch did not import cleanly"
 import torch
 flavor = "CPU-only"
 if getattr(torch.version, "hip", None):
@@ -173,7 +180,7 @@ MODE="${1:-}"
 case "$MODE" in
     base) setup_base ;;
     onnx|torch)
-        [ -d .venv ] || setup_base
+        [ -f "$VENV_READY" ] || setup_base
         "setup_$MODE"
         ;;
     "") setup_base; setup_onnx ;;

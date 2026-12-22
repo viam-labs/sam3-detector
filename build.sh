@@ -48,7 +48,7 @@ if [ "$PACKAGE" = "source" ]; then
     # shellcheck disable=SC2086
     tar --exclude='__pycache__' --exclude='*.pyc' -czf module.tar.gz \
         meta.json run.sh start first_run.sh load_hf_env.sh \
-        setup.sh detect_target.sh download_checkpoint.sh login_hf.sh \
+        setup.sh module_paths.sh detect_target.sh download_checkpoint.sh login_hf.sh \
         requirements-base.txt requirements-onnx.txt requirements-torch.txt pyproject.toml .python-version \
         src \
         viam_sam3-detector_sam3.md viam_sam3-detector_sam3-segments.md \
