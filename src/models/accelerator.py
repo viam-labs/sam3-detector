@@ -1,8 +1,8 @@
 """Process-wide guard for SAM3 work on the GPU.
 
 Every resource in this module process uses the same SAM3 weights (see
-`models.loader`), so one lock serializes model work instead of one lock per
-resource.
+`models.loader` for PyTorch and `models.onnx_processor` for ONNX Runtime), so
+one lock serializes model work instead of one lock per resource.
 
 Some CUDA errors cannot be recovered from inside the process. The driver
 invalidates the context, every later call fails with the same error, and
@@ -47,6 +47,10 @@ CONTEXT_LOST_MARKERS = (
     "error has occured in external entity",
 )
 
+# How each runtime introduces the cudaGetErrorString text. PyTorch: "CUDA error:
+# <text>" (ROCm: "HIP error"). ONNX Runtime: "CUDA failure <code>: <text>".
+CUDA_ERROR_PREFIXES = ("cuda error", "hip error", "cuda failure")
+
 RESTART_EXIT_CODE = 1
 # Long enough for the failing request to return its error and for the log
 # lines below to reach viam-server, which forwards them asynchronously.
@@ -65,13 +69,19 @@ def _error_chain(err: BaseException) -> Iterator[BaseException]:
         current = current.__cause__ or current.__context__
 
 
+def _is_gpu_runtime_error(err: BaseException) -> bool:
+    # ONNX Runtime's exceptions (Fail, RuntimeException, ...) derive from
+    # Exception, not RuntimeError.
+    return isinstance(err, RuntimeError) or type(err).__module__.startswith("onnxruntime")
+
+
 def is_fatal_accelerator_error(err: BaseException) -> bool:
     """True when `err` means this process can no longer use the GPU."""
     for link in _error_chain(err):
-        if not isinstance(link, RuntimeError):
+        if not _is_gpu_runtime_error(link):
             continue
         text = str(link).lower()
-        if "cuda error" not in text and "hip error" not in text:
+        if not any(prefix in text for prefix in CUDA_ERROR_PREFIXES):
             continue
         if any(marker in text for marker in CONTEXT_LOST_MARKERS):
             return True
@@ -81,7 +91,7 @@ def is_fatal_accelerator_error(err: BaseException) -> bool:
 def _exit_process() -> None:
     sys.stdout.flush()
     sys.stderr.flush()
-    # os._exit rather than sys.exit: interpreter teardown runs torch destructors
+    # os._exit rather than sys.exit: interpreter teardown runs GPU destructors
     # against the dead context and can hang, and SystemExit raised from a timer
     # thread would not stop the process at all.
     os._exit(RESTART_EXIT_CODE)

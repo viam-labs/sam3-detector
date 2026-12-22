@@ -143,30 +143,38 @@ will never use a GPU no matter what hardware is present. The published
 
 ## GPU memory and fault recovery
 
-Every resource in the module process uses the same copy of the SAM3 weights.
-Configuring a left and a right `sam3-segments` service loads the image model
-once, not twice; each service keeps its own label and confidence threshold.
-The `sam3` model's video predictor is shared the same way. Inference is
-serialized across resources.
+Every resource in the module process uses the same copy of the SAM3 weights,
+on both backends. Configuring a left and a right `sam3-segments` service loads
+the image model once, not twice; each service keeps its own label and
+confidence threshold. With PyTorch the `sam3` model's video predictor is shared
+the same way. Inference is serialized across resources.
 
-Some CUDA errors leave the process unable to use the GPU again, for example
-`CUDA error: unspecified launch failure` (the driver logs an Xid alongside it).
-Every later call would fail while the service still shows as ready. When the
-module sees one of these it logs the error with its traceback, returns the
-error to the caller, and exits about a second later. viam-server restarts the
-module and re-adds its services with a new CUDA context, so expect one failed
-call followed by a model reload.
+Some CUDA errors leave the process unable to use the GPU again (the driver logs
+an Xid alongside them). Every later call would fail while the service still
+shows as ready. The module recognizes these on both backends:
+
+| Backend | Example |
+|---|---|
+| PyTorch | `CUDA error: unspecified launch failure` |
+| ONNX Runtime | `CUDA failure 719: unspecified launch failure ; GPU=0 ; ...` |
+
+When it sees one it logs the error with its traceback, returns the error to the
+caller, and exits about a second later. viam-server restarts the module and
+re-adds its services with a new CUDA context, so expect one failed call
+followed by a model reload.
 
 Out-of-memory errors and errors from an unsupported GPU do not trigger a
-restart, because a restart would not fix them.
+restart, because a restart would not fix them. On ONNX Runtime, cuDNN, cuBLAS
+and TensorRT failures do not trigger one either: their messages do not say
+whether the context is lost.
 
 If the driver cannot initialize the GPU at all (for example a hung GPU, which
 the kernel log reports as `nvidia-modeset: ERROR: GPU:0: Error while waiting
-for GPU progress`), a restart does not help either. The services fail to build
-and the error names the driver's own message, such as `CUDA unknown error`.
-That state usually needs a reboot. The `sam3` package currently allocates on
-CUDA while building the model, so on a machine in this state the module cannot
-run on CPU instead.
+for GPU progress`), a restart does not help either, and that state usually
+needs a reboot. With PyTorch the services fail to build and the error names the
+driver's own message, such as `CUDA unknown error`; the `sam3` package
+allocates on CUDA while building the model, so the module cannot run on CPU
+instead. ONNX Runtime reports its own load error in that state.
 
 To investigate a fault:
 

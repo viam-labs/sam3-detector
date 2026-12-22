@@ -17,6 +17,20 @@ LAUNCH_FAILURE = (
     "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html"
 )
 
+# Shape of a failed InferenceSession.run on the CUDA provider. The text after
+# "Status Message:" is the format string in onnxruntime's cuda_call.cc.
+ORT_LAUNCH_FAILURE = (
+    "[ONNXRuntimeError] : 1 : FAIL : Non-zero status code returned while running Conv node. "
+    "Name:'/image_encoder/Conv' Status Message: CUDA failure 719: unspecified launch failure ; "
+    "GPU=0 ; hostname=vino2 ; file=cudnn_common.cc ; line=42 ; expr=cudaDeviceSynchronize(); "
+)
+
+
+def ort_error(message: str, name: str = "Fail") -> Exception:
+    """An exception shaped like onnxruntime's: its own module, not a RuntimeError."""
+    cls = type(name, (Exception,), {"__module__": "onnxruntime.capi.onnxruntime_pybind11_state"})
+    return cls(message)
+
 
 @pytest.fixture
 def exits(monkeypatch):
@@ -95,9 +109,39 @@ def test_every_error_nvidia_documents_as_needing_a_relaunch_is_fatal(message):
     assert accelerator.is_fatal_accelerator_error(RuntimeError(f"CUDA error: {message}"))
 
 
+@pytest.mark.parametrize("name", ["Fail", "RuntimeException", "EPFail"])
+def test_onnxruntime_launch_failure_is_fatal(name):
+    assert accelerator.is_fatal_accelerator_error(ort_error(ORT_LAUNCH_FAILURE, name))
+
+
+def test_real_onnxruntime_exception_is_recognized():
+    state = pytest.importorskip("onnxruntime.capi.onnxruntime_pybind11_state")
+    assert not issubclass(state.Fail, RuntimeError)
+    assert accelerator.is_fatal_accelerator_error(state.Fail(ORT_LAUNCH_FAILURE))
+
+
+def test_onnxruntime_failure_wrapped_by_the_loader_is_fatal():
+    try:
+        try:
+            raise ort_error(ORT_LAUNCH_FAILURE)
+        except Exception as cause:
+            raise RuntimeError("osam could not load 'sam3' on cuda") from cause
+    except RuntimeError as wrapped:
+        assert accelerator.is_fatal_accelerator_error(wrapped)
+
+
 @pytest.mark.parametrize(
     "err",
     [
+        ort_error(
+            "[ONNXRuntimeError] : 1 : FAIL : CUDA failure 2: out of memory ; GPU=0 ; hostname=vino2 ; "
+            "file=cuda_allocator.cc ; line=47 ; expr=cudaMalloc((void**)&p, size); "
+        ),
+        ort_error(
+            "[ONNXRuntimeError] : 1 : FAIL : CUDNN failure 5003: CUDNN_STATUS_EXECUTION_FAILED_CUDART ; "
+            "GPU=0 ; hostname=vino2 ; file=conv.cc ; line=450 ; expr=cudnnConvolutionForward(...); "
+        ),
+        ort_error("[ONNXRuntimeError] : 2 : INVALID_ARGUMENT : Unexpected input data type", "InvalidArgument"),
         RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB"),
         RuntimeError("CUDA error: out of memory"),
         RuntimeError("CUDA error: no kernel image is available for execution on the device"),
@@ -110,6 +154,8 @@ def test_every_error_nvidia_documents_as_needing_a_relaunch_is_fatal(message):
         ),
         RuntimeError("mat1 and mat2 must have the same dtype, but got BFloat16 and Float"),
         ValueError("unspecified launch failure"),
+        RuntimeError("camera worker exited: unspecified launch failure"),
+        ort_error("[ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : an illegal memory access was encountered"),
     ],
 )
 def test_errors_a_restart_cannot_fix_are_not_fatal(err):
@@ -256,4 +302,40 @@ def test_tracker_does_not_fall_back_to_image_detection_on_a_dead_context(exits, 
     with pytest.raises(RuntimeError, match="unspecified launch failure"):
         svc._detect_frame(np.zeros((80, 100, 3), dtype=np.uint8))
     processor.set_image.assert_not_called()
+    assert exits.done.wait(timeout=2)
+
+
+def test_onnx_segments_launch_failure_restarts_the_module(exits, monkeypatch):
+    monkeypatch.setenv("SAM3_BACKEND", "onnx")
+    from models.onnx_processor import OsamProcessor
+
+    client = MagicMock()
+    client.segment.side_effect = ort_error(ORT_LAUNCH_FAILURE)
+    svc = Sam3Segments.__new__(Sam3Segments)
+    svc._lock = threading.Lock()
+    svc._device = "cuda"
+    svc._processor = OsamProcessor(client, confidence_threshold=0.5)
+    svc._label = "stemless wine glass"
+    svc._confidence_threshold = 0.5
+
+    with pytest.raises(Exception, match="CUDA failure 719"):
+        svc._sam3_text_prompt(np.zeros((80, 100, 3), dtype=np.uint8))
+    assert exits.done.wait(timeout=2)
+    assert exits.calls == [1]
+
+
+def test_onnx_detector_launch_failure_restarts_the_module(exits, monkeypatch):
+    monkeypatch.setenv("SAM3_BACKEND", "onnx")
+    from models.onnx_processor import OsamProcessor
+
+    client = MagicMock()
+    client.segment.side_effect = ort_error(ORT_LAUNCH_FAILURE)
+    svc = Sam3.__new__(Sam3)
+    svc._device = "cuda"
+    svc._processor = OsamProcessor(client, confidence_threshold=0.5)
+    svc._label = "cup"
+    svc._confidence_threshold = 0.5
+
+    with pytest.raises(Exception, match="CUDA failure 719"):
+        svc._run_image_on_array(np.zeros((80, 100, 3), dtype=np.uint8))
     assert exits.done.wait(timeout=2)
