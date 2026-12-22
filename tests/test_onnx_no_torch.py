@@ -62,8 +62,6 @@ SCRIPT = textwrap.dedent(
 
 def test_onnx_path_never_imports_torch():
     env = dict(os.environ, SAM3_BACKEND="onnx", PYTHONPATH=os.path.abspath(SRC))
-    proc = subprocess.run(
-        [sys.executable, "-c", SCRIPT], env=env, capture_output=True, text=True, timeout=120
-    )
+    proc = subprocess.run([sys.executable, "-c", SCRIPT], env=env, capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert proc.stdout.strip().endswith("OK")

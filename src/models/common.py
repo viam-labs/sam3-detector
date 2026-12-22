@@ -52,6 +52,7 @@ def warm_up_inference(fn: Callable[[], object], what: str) -> None:
 
     _INFERENCE_EXECUTOR.submit(run)
 
+
 # Official SAM 3 checkpoint. SAM 3.1 multiplex is a separate (incompatible)
 # weight file; this module targets the public `facebook/sam3` image + video
 # builders, which load `sam3.pt`.
@@ -149,9 +150,7 @@ def onnx_device() -> str:
     """
     import onnxruntime  # lazy: the torch venv has no onnxruntime
 
-    if "CUDAExecutionProvider" in onnxruntime.get_available_providers() and os.path.exists(
-        "/dev/nvidiactl"
-    ):
+    if "CUDAExecutionProvider" in onnxruntime.get_available_providers() and os.path.exists("/dev/nvidiactl"):
         return "cuda"
     return "cpu"
 
@@ -220,8 +219,7 @@ def select_device() -> str:
     if torch.cuda.is_available():
         # torch.cuda covers ROCm too; HIP builds report AMD cards through this API.
         LOGGER.info(
-            f"Using GPU: {torch.cuda.get_device_name(0)} "
-            f"(torch {build['torch_version']}, {build['torch_gpu_support']})"
+            f"Using GPU: {torch.cuda.get_device_name(0)} (torch {build['torch_version']}, {build['torch_gpu_support']})"
         )
         return "cuda"
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
@@ -325,9 +323,7 @@ def download_checkpoint(dest_dir: Optional[str] = None) -> str:
     from huggingface_hub import hf_hub_download
 
     if dest_dir is None:
-        dest_dir = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "..", "..", "checkpoints"
-        )
+        dest_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "checkpoints")
     os.makedirs(dest_dir, exist_ok=True)
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     try:
