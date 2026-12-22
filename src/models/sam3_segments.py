@@ -59,7 +59,6 @@ from models.common import (
     runtime_info,
     sam3_amp_context,
     viam_image_to_numpy,
-    warm_up_inference,
 )
 from models.loader import load_image_processor
 from models.prepare import Preparation
@@ -183,20 +182,31 @@ class Sam3Segments(Vision, EasyResource):
         instance._lock = threading.Lock()
         instance._choice = resolve_backend(config.attributes.fields)
         instance._apply_config(config, dependencies)
-        instance._start_preparation()
+        instance._start_preparation(instance._choice)
         instance._robot_client = None
         return instance
 
-    def _start_preparation(self) -> None:
+    def _start_preparation(self, choice: BackendChoice, replaces: Optional[Preparation] = None) -> None:
         """Install, download and load in the background; new()/reconfigure() return at once."""
-        backend = self._choice.name
+        backend = choice.name
         with self._lock:
+            self._choice = choice
             self._processor = None
             self._loaded_from = None
-            self._prep = Preparation(backend, lambda device: self._load(device, backend))
+            self._prep = Preparation(
+                backend,
+                lambda device: self._load(device, backend),
+                warm_up=lambda models: self._sam3_text_prompt(
+                    np.zeros((480, 640, 3), dtype=np.uint8), models[1], models[0], backend
+                ),
+                release=self._release_models,
+                after=replaces,
+            )
+        if replaces is not None:
+            replaces.cancel()
         note_backend_in_use(self.name, backend)
         LOGGER.info(
-            f"Using the {backend} backend ({self._choice.source}); "
+            f"Using the {backend} backend ({choice.source}); "
             f'set "backend": "onnx" or "torch" on the service to change it'
         )
         self._prep.start()
@@ -206,30 +216,32 @@ class Sam3Segments(Vision, EasyResource):
         LOGGER.debug(f"Loading SAM3 ImageProcessor ({SAM3_MODEL_ID}) on {device}")
         processor = load_image_processor(device, backend, confidence_threshold=self._confidence_threshold)
         LOGGER.info("SAM3 ImageProcessor loaded")
-        # Uses the processor just built: the preparation is not ready yet, so
-        # self._processor is not set.
-        warm_up_inference(
-            lambda: self._sam3_text_prompt(np.zeros((480, 640, 3), dtype=np.uint8), processor, device, backend),
-            "the SAM3 image model",
-        )
         return device, processor
 
-    def _ensure_ready(self) -> None:
-        """Raise NotReadyError until the preparation finishes, then adopt its processor."""
+    def _release_models(self, models: Tuple[str, object]) -> None:
+        """Drop the processor this service stopped using; runs on the inference thread."""
+        processor = models[1]
+        with self._lock:
+            if self._processor is processor:  # closed, not switched
+                self._processor = self._loaded_from = None
+        if hasattr(processor, "close"):
+            processor.close()
+
+    def _adopt_ready_models(self) -> None:
+        """Lock held, on the inference thread: raise NotReadyError unless the current
+        preparation is ready, then adopt its models.
+
+        Call it in the same locked block as the inference: a backend switch
+        anywhere before that is seen here, and one after it waits for the lock.
+        """
         prep = self._prep
         prep.require_ready()
-        with self._lock:
-            if prep is not self._prep:
-                # A backend switch landed after require_ready(): never adopt the
-                # old result; this raises for the new, unready preparation.
-                prep = self._prep
-                prep.require_ready()
-            if self._loaded_from is prep:
-                return
-            self._device, self._processor = prep.result
-            if hasattr(self._processor, "confidence_threshold"):
-                self._processor.confidence_threshold = self._confidence_threshold
-            self._loaded_from = prep
+        if self._loaded_from is prep:
+            return
+        self._device, self._processor = prep.result
+        if hasattr(self._processor, "confidence_threshold"):
+            self._processor.confidence_threshold = self._confidence_threshold
+        self._loaded_from = prep
 
     def reconfigure(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> None:
         """Swap camera and detector clients and keep the loaded SAM3 weights
@@ -243,10 +255,10 @@ class Sam3Segments(Vision, EasyResource):
         restart = choice.name != self._choice.name or self._prep.state == "failed"
         # Apply first: if it raises, the next reconfigure must still see the switch.
         self._apply_config(config, dependencies)
-        self._choice = choice
         if restart:
-            self._start_preparation()
+            self._start_preparation(choice, replaces=self._prep)
             return
+        self._choice = choice
         LOGGER.info(f"Reconfigured {self.name} with camera {self._camera_name!r} without reloading the SAM3 model")
 
     def _apply_config(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> None:
@@ -525,8 +537,14 @@ class Sam3Segments(Vision, EasyResource):
 
     def _decode_and_prompt(self, image: ViamImage) -> Tuple[List[RawDetection], List[np.ndarray]]:
         """Runs on the inference thread."""
-        self._ensure_ready()
-        return self._sam3_text_prompt(viam_image_to_numpy(image))
+        self._prep.require_ready()  # before paying for the decode
+        image_np = viam_image_to_numpy(image)
+        with self._lock:
+            self._adopt_ready_models()
+            # A switch after this releases the processor on this same thread,
+            # so it stays usable until the call returns.
+            processor, device, backend = self._processor, self._device, self._choice.name
+        return self._sam3_text_prompt(image_np, processor, device, backend)
 
     async def get_object_point_clouds(
         self,
@@ -678,6 +696,7 @@ class Sam3Segments(Vision, EasyResource):
 
     async def close(self):
         forget_backend(self.name)  # an in-flight preparation is a daemon thread
+        self._prep.cancel()
         if self._robot_client is not None:
             await self._robot_client.close()
             self._robot_client = None

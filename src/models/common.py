@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import os
 import sys
@@ -35,6 +36,19 @@ async def run_inference(fn: Callable[..., T], *args) -> T:
     return await asyncio.get_running_loop().run_in_executor(_INFERENCE_EXECUTOR, fn, *args)
 
 
+def submit_inference(fn: Callable[[], object]) -> None:
+    """Queue fn on the inference thread, after the work already queued there."""
+    _INFERENCE_EXECUTOR.submit(fn)
+
+
+def free_gpu_memory() -> None:
+    """Return the memory of dropped torch models to the GPU, for the other backend."""
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def warm_up_inference(fn: Callable[[], object], what: str) -> None:
     """Queue fn on the inference thread without waiting for it.
 
@@ -50,7 +64,7 @@ def warm_up_inference(fn: Callable[[], object], what: str) -> None:
         except Exception as err:  # a failed warm-up must not break the service
             LOGGER.warning(f"Warm-up of {what} failed ({err}); the first call will be slower")
 
-    _INFERENCE_EXECUTOR.submit(run)
+    submit_inference(run)
 
 
 # Official SAM 3 checkpoint. SAM 3.1 multiplex is a separate (incompatible)

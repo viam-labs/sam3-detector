@@ -203,3 +203,97 @@ def test_installer_env_silences_progress_bars_and_tolerates_bad_bytes(tmp_path, 
     prepare.install_backend("onnx")
     assert lines[0] == "1 1"
     assert len(lines) == 2  # the invalid byte did not raise
+
+
+def _drain():
+    """Wait for the inference thread to finish what is queued on it."""
+    common._INFERENCE_EXECUTOR.submit(lambda: None).result(10)
+
+
+def _tracked(name, events, **kw):
+    return _prep(
+        load=lambda d: events.append(f"load {name}") or name,
+        warm_up=lambda r: events.append(f"warm {r}"),
+        release=lambda r: events.append(f"release {r}"),
+        **kw,
+    )
+
+
+def test_cancel_during_download_never_loads():
+    events, entered, gate = [], threading.Event(), threading.Event()
+
+    def weights(b, d):
+        entered.set()
+        gate.wait(10)
+
+    p = _tracked("old", events, weights=weights)
+    p.start()
+    assert entered.wait(10)
+    p.cancel()
+    new = _tracked("new", events, backend="torch", after=p)
+    run(new)  # does not wait for the old download
+    gate.set()
+    assert p.wait(10)
+    _drain()
+    assert events == ["load new", "warm new"]
+    assert (p.state, new.state) == ("cancelled", "ready")
+    with pytest.raises(NotReadyError, match="unloaded"):
+        p.require_ready()
+
+
+def test_cancel_during_load_releases_the_late_result_without_warm_up():
+    events, entered, gate = [], threading.Event(), threading.Event()
+    p = _tracked("old", events)
+    p._load = lambda d: (entered.set(), gate.wait(10), "old")[2]
+    p.start()
+    assert entered.wait(10)
+    p.cancel()
+    gate.set()
+    assert p.wait(10)
+    _drain()
+    assert events == ["release old"]
+    assert p.result is None
+
+
+def test_replacement_loads_after_in_flight_work_and_release():
+    events, gate = [], threading.Event()
+    old = _tracked("old", events)
+    run(old)
+    _drain()
+    common.submit_inference(lambda: (gate.wait(10), events.append("in-flight call done")))
+    old.cancel()
+    new = _tracked("new", events, backend="torch", after=old)
+    new.start()
+    assert not new.wait(0.2)
+    gate.set()
+    assert new.wait(10)
+    _drain()
+    assert events == ["load old", "warm old", "in-flight call done", "release old", "load new", "warm new"]
+
+
+def test_replacement_loads_after_a_failed_load():
+    def boom(d):
+        raise RuntimeError("no")
+
+    old = _prep(load=boom)
+    run(old)
+    assert old.state == "failed"
+    old.cancel()
+    new = _prep(after=old)
+    run(new)
+    assert new.state == "ready"
+
+
+def test_progress_redraws_are_not_logged_one_by_one(monkeypatch):
+    logged = []
+    monkeypatch.setattr(prepare, "LOGGER", type("L", (), {"info": staticmethod(logged.append)}))
+    script = (
+        "import sys\n"
+        "for name in ('a.onnx', 'b.onnx'):\n"
+        "    for i in range(101): sys.stderr.write(f'\\rpulling {name} {i}%')\n"
+        "    sys.stderr.write('\\n')\n"
+        "sys.exit('disk full')\n"
+    )
+    with pytest.raises(PreparationError, match="disk full"):
+        prepare._run_logged([sys.executable, "-c", script], dict(os.environ), "pull")
+    assert logged == ["pulling a.onnx 0%", "pulling b.onnx 0%", "disk full"]

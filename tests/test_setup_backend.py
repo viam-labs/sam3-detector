@@ -95,3 +95,17 @@ def test_backend_install_fails_when_base_versions_unreadable(module_dir):
     result = setup(module_dir, "onnx", check=False, FAKE_UV_FREEZE_FAIL="1")
     assert result.returncode != 0
     assert "pip install -r requirements-onnx.txt" not in uv_log(module_dir)
+
+
+def test_pyinstaller_build_finds_bootstrapped_uv(module_dir):
+    """setup.sh installs uv under ~/.local/bin and can only change its own PATH."""
+    home = module_dir / "home"
+    (home / ".local/bin").mkdir(parents=True)
+    shutil.copy(ROOT / "build.sh", module_dir / "build.sh")
+    # Stands in for setup.sh bootstrapping uv; the build then stops at the
+    # torch flavor check, after the step under test.
+    (module_dir / "setup.sh").write_text(f'#!/bin/sh\ncp "{module_dir}/bin/uv" "$HOME/.local/bin/uv"\n')
+    (module_dir / "setup.sh").chmod(0o755)
+    env = {**os.environ, "HOME": str(home), "PATH": "/usr/bin:/bin", "SAM3_BUILD_TARGET": "linux-cpu"}
+    subprocess.run(["sh", "build.sh", "--bundle"], cwd=module_dir, env=env, capture_output=True, text=True)
+    assert "pip install pyinstaller" in uv_log(module_dir)

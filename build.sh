@@ -69,6 +69,8 @@ echo "Building PyInstaller bundle for target: $SAM3_BUILD_TARGET"
 
 # Ensure dependencies are installed (creates venv, installs correct torch).
 # PyInstaller bundles are torch-only.
+# setup.sh may install uv here, on a PATH that ends with its own shell.
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 ./setup.sh base && ./setup.sh torch
 uv pip install pyinstaller
 

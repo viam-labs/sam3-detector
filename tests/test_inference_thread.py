@@ -53,6 +53,9 @@ class _ReadyPrep:
     def status(self):
         return {"state": self.state, "error": self.error}
 
+    def cancel(self):
+        pass
+
 
 def _sam3(monkeypatch, threads):
     monkeypatch.setattr(sam3_mod, "viam_image_to_numpy", lambda img: np.zeros((4, 4, 3), np.uint8))
@@ -76,9 +79,10 @@ def _segments(monkeypatch, threads):
     inst._lock = threading.Lock()
     inst.name = "svc"
     inst._prep = inst._loaded_from = _ReadyPrep()
+    inst._choice = BackendChoice("onnx", "default")
     inst._detector = None
 
-    def slow_prompt(color_np):
+    def slow_prompt(color_np, *models):
         threads.append(threading.current_thread().name)
         time.sleep(SLOW)
         return [], []

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 from pathlib import Path
 from typing import Callable, Deque, Dict, Generic, List, Optional, TypeVar
@@ -19,7 +21,13 @@ from typing import Callable, Deque, Dict, Generic, List, Optional, TypeVar
 from viam.logging import getLogger
 
 from models.backend import is_frozen, is_jetson
-from models.common import find_bundled_checkpoint, select_device
+from models.common import (
+    find_bundled_checkpoint,
+    free_gpu_memory,
+    select_device,
+    submit_inference,
+    warm_up_inference,
+)
 
 LOGGER = getLogger(__name__)
 
@@ -31,6 +39,10 @@ MODULE_ROOT = Path(os.environ.get("SAM3_ROOT") or Path(__file__).resolve().paren
 JETSON_TORCH_MESSAGE = "PyTorch on Jetson needs a JetPack build of torch installed by hand; use backend: onnx"
 
 _LOCKS: Dict[str, threading.Lock] = {"onnx": threading.Lock(), "torch": threading.Lock()}
+
+
+PROGRESS_LOG_SECONDS = 30.0
+_PERCENT = re.compile(r"\s*\d+%$")
 
 
 class NotReadyError(RuntimeError):
@@ -68,10 +80,18 @@ def _run_logged(cmd: List[str], env: Dict[str, str], what: str) -> None:
         errors="replace",
     )
     assert proc.stdout is not None
+    last_status, last_logged = "", 0.0
     for line in proc.stdout:
         line = line.rstrip("\n")
-        tail.append(line)
-        LOGGER.info(line)
+        # osam redraws "pulling <file> 42%" with \r and has no flag to stop it.
+        status = _PERCENT.sub("", line)
+        now = time.monotonic()
+        if status != line and status == last_status and now - last_logged < PROGRESS_LOG_SECONDS:
+            continue
+        last_status, last_logged = status, now
+        if line:
+            tail.append(line)
+            LOGGER.info(line)
     code = proc.wait()
     if code != 0:
         raise PreparationError(f"{what} failed (exit {code}):\n" + "\n".join(tail))
@@ -105,12 +125,26 @@ def fetch_weights(backend: str, device: str) -> None:
     _run_logged([MODULE_ROOT / "download_checkpoint.sh"], env, "download_checkpoint.sh")
 
 
+class _Cancelled(Exception):
+    pass
+
+
 class Preparation(Generic[T]):
+    """Installs, downloads and loads one backend, and owns the loaded models.
+
+    cancel() (backend switch, service close) stops it before the next step and
+    releases whatever it loaded. warm_up and release run on the inference
+    thread, so release comes after any call still using the models.
+    """
+
     def __init__(
         self,
         backend: str,
         load: Callable[[str], T],
         *,
+        warm_up: Optional[Callable[[T], object]] = None,
+        release: Optional[Callable[[T], object]] = None,
+        after: Optional["Preparation"] = None,
         installed: Callable[[str], bool] = backend_installed,
         install: Callable[[str], None] = install_backend,
         weights: Callable[[str, str], None] = fetch_weights,
@@ -118,6 +152,13 @@ class Preparation(Generic[T]):
     ) -> None:
         self.backend = backend
         self._load = load
+        self._warm_up = warm_up
+        self._release = release
+        self._after = after  # the one this replaces: load once its models are gone
+        self._cancelled = False
+        self._state_lock = threading.Lock()
+        self._unloaded = threading.Event()  # clear while models are loading or loaded
+        self._unloaded.set()
         self._installed = installed
         self._install = install
         self._weights = weights
@@ -130,23 +171,84 @@ class Preparation(Generic[T]):
     def start(self) -> None:
         threading.Thread(target=self._run, name=f"sam3-prepare-{self.backend}", daemon=True).start()
 
+    def cancel(self) -> None:
+        """Stop before the next step and release the models. Does not block."""
+        with self._state_lock:
+            self._cancelled = True
+            loaded = self.state == "ready"
+            self.state = "cancelled"
+        if loaded:
+            submit_inference(self._unload)
+
+    def wait_unloaded(self) -> None:
+        """Block until this preparation, and those it replaced, hold no models."""
+        after = self._after
+        if after is not None:
+            after.wait_unloaded()
+            self._after = None
+        self._unloaded.wait()
+
+    def _enter(self, state: str) -> None:
+        with self._state_lock:
+            if self._cancelled:
+                raise _Cancelled()
+            if state == "loading":
+                self._unloaded.clear()
+            self.state = state
+
+    def _unload(self) -> None:
+        """Runs on the inference thread."""
+        try:
+            result, self.result = self.result, None
+            if self._release is not None and result is not None:
+                self._release(result)
+            del result
+            free_gpu_memory()
+        except Exception as err:
+            LOGGER.warning(f"unloading the {self.backend} backend failed: {err}")
+        finally:
+            self._unloaded.set()
+
+    def _warm_up_unless_cancelled(self) -> None:
+        if not self._cancelled and self._warm_up is not None:
+            self._warm_up(self.result)
+
     def _run(self) -> None:
         try:
             with _LOCKS[self.backend]:
-                self.state = "installing"
+                self._enter("installing")
                 if not self._installed(self.backend):
                     self._install(self.backend)
                     # Packages just installed into this interpreter's venv.
                     importlib.invalidate_caches()
                 dev = self._device(self.backend)
-                self.state = "downloading weights"
+                self._enter("downloading weights")
                 self._weights(self.backend, dev)
-            self.state = "loading"
-            self.result = self._load(dev)
-            self.state = "ready"
+            if self._after is not None:
+                self._after.wait_unloaded()
+                self._after = None
+            self._enter("loading")
+            try:
+                self.result = self._load(dev)
+            except BaseException:
+                self._unloaded.set()
+                raise
+            if not self._cancelled:
+                # Queued before "ready", so the first real call waits behind it.
+                warm_up_inference(self._warm_up_unless_cancelled, "the SAM3 image model")
+            with self._state_lock:
+                if not self._cancelled:
+                    self.state = "ready"
+                    return
+            submit_inference(self._unload)
+        except _Cancelled:
+            LOGGER.debug(f"preparing the {self.backend} backend was cancelled")
         except Exception as err:
-            self.error = str(err)
-            self.state = "failed"
+            with self._state_lock:
+                if self._cancelled:
+                    return
+                self.error = str(err)
+                self.state = "failed"
             LOGGER.error(f"preparing the {self.backend} backend failed: {err}")
         finally:
             self._done.set()
@@ -157,10 +259,12 @@ class Preparation(Generic[T]):
             return
         if state == "failed":
             raise NotReadyError(f"SAM3 could not prepare the {self.backend} backend: {self.error}")
+        if state == "cancelled":
+            raise NotReadyError(f"the {self.backend} backend was unloaded: the service closed or switched backend")
         raise NotReadyError(f"SAM3 is still preparing the {self.backend} backend ({state}); check status")
 
     def status(self) -> Dict[str, str]:
         return {"state": self.state, "error": self.error}
 
-    def wait(self, timeout: float) -> bool:
+    def wait(self, timeout: Optional[float]) -> bool:
         return self._done.wait(timeout)

@@ -91,14 +91,14 @@ def test_one_pixel_wide_object_is_kept():
     assert (det.x_min, det.x_max) == (4, 5)
 
 
-# --- get_client: error classification and log quieting ---------------------
+# --- _create_client: error classification and log quieting ---------------------
 
 
 def _install_fakes(monkeypatch, load_exc):
     import sys
     import types
 
-    from models.onnx_processor import get_client
+    from models.onnx_processor import _create_client
 
     class NotPulledError(Exception):
         pass
@@ -135,19 +135,15 @@ def _install_fakes(monkeypatch, load_exc):
     ort.SessionOptions = SessionOptions
     ort.InferenceSession = InferenceSession
     monkeypatch.setitem(sys.modules, "onnxruntime", ort)
-    get_client.cache_clear()
-    return get_client, disabled
+    return _create_client, disabled
 
 
 def test_get_client_not_pulled_points_at_first_run(monkeypatch):
     import pytest
 
-    get_client, _ = _install_fakes(monkeypatch, "notpulled")
-    try:
-        with pytest.raises(RuntimeError) as ei:
-            get_client("cpu")
-    finally:
-        get_client.cache_clear()
+    create_client, _ = _install_fakes(monkeypatch, "notpulled")
+    with pytest.raises(RuntimeError) as ei:
+        create_client("cpu")
     assert "osam pull sam3 --device cpu" in str(ei.value)
     assert ".first_run_succeeded" in str(ei.value)
 
@@ -155,12 +151,9 @@ def test_get_client_not_pulled_points_at_first_run(monkeypatch):
 def test_get_client_other_failure_points_at_cuda(monkeypatch):
     import pytest
 
-    get_client, _ = _install_fakes(monkeypatch, RuntimeError("CUDAExecutionProvider failed"))
-    try:
-        with pytest.raises(RuntimeError) as ei:
-            get_client("cuda")
-    finally:
-        get_client.cache_clear()
+    create_client, _ = _install_fakes(monkeypatch, RuntimeError("CUDAExecutionProvider failed"))
+    with pytest.raises(RuntimeError) as ei:
+        create_client("cuda")
     msg = str(ei.value)
     assert "CUDAExecutionProvider failed" in msg
     assert "LD_LIBRARY_PATH" in msg and "driver" in msg
@@ -168,11 +161,8 @@ def test_get_client_other_failure_points_at_cuda(monkeypatch):
 
 
 def test_get_client_success_quiets_osam_logs(monkeypatch):
-    get_client, disabled = _install_fakes(monkeypatch, None)
-    try:
-        client = get_client("cpu")
-    finally:
-        get_client.cache_clear()
+    create_client, disabled = _install_fakes(monkeypatch, None)
+    client = create_client("cpu")
     assert client is not None
     # osam DEBUG lines and onnxruntime graph-optimizer warnings both reach
     # viam-server's stderr, which logs them at error level.
@@ -184,11 +174,8 @@ def _client_with_cpus(monkeypatch, allowed, host):
 
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(allowed)), raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: host)
-    get_client, _ = _install_fakes(monkeypatch, None)
-    try:
-        get_client("cuda")
-    finally:
-        get_client.cache_clear()
+    create_client, _ = _install_fakes(monkeypatch, None)
+    create_client("cuda")
     import sys
 
     return sys.modules["onnxruntime"]
@@ -208,3 +195,67 @@ def test_threads_match_cpuset_smaller_than_host(monkeypatch):
 def test_threads_left_alone_when_all_cpus_allowed(monkeypatch):
     ort = _client_with_cpus(monkeypatch, allowed=14, host=14)
     assert ort.InferenceSession("m").options is None
+
+
+# --- acquire_client / release_client ---------------------------------------
+
+
+def _fake_loads(monkeypatch, load=lambda: None):
+    from models import onnx_processor
+
+    made = []
+
+    class Client(FakeClient):
+        def __init__(self):
+            super().__init__([])
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+
+    def create(device):
+        client = Client()
+        made.append(client)
+        load()
+        return client
+
+    monkeypatch.setattr(onnx_processor, "_create_client", create)
+    monkeypatch.setattr(onnx_processor, "_CLIENTS", {})
+    monkeypatch.setattr(onnx_processor, "_USERS", {})
+    return made
+
+
+def test_services_starting_together_share_one_client(monkeypatch):
+    import threading
+    import time
+
+    from models.loader import load_image_processor
+
+    made = _fake_loads(monkeypatch, load=lambda: time.sleep(0.2))
+    procs = []
+    threads = [threading.Thread(target=lambda: procs.append(load_image_processor("cuda", "onnx"))) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert len(made) == 1
+    assert procs[0]._client is procs[1]._client is made[0]
+
+
+def test_last_user_unloads_the_client(monkeypatch):
+    import pytest
+
+    from models.loader import load_image_processor
+
+    made = _fake_loads(monkeypatch)
+    first, second = load_image_processor("cuda", "onnx"), load_image_processor("cuda", "onnx")
+    first.close()
+    first.close()  # twice must not count for the other service
+    assert made[0].closed == 0
+    second.set_text_prompt("cup", second.set_image(Image.new("RGB", (W, H))))
+    second.close()
+    assert made[0].closed == 1
+    with pytest.raises(RuntimeError, match="closed"):  # osam would silently reload the model
+        second.set_text_prompt("cup", second.set_image(Image.new("RGB", (W, H))))
+    load_image_processor("cuda", "onnx")
+    assert len(made) == 2

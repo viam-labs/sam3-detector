@@ -27,7 +27,9 @@ class _Str:
 class FakePrep:
     made = []
 
-    def __init__(self, backend, load):
+    def __init__(self, backend, load, *, warm_up, release, after):
+        self.warm_up, self.release, self.after = warm_up, release, after
+        self.cancels = 0
         self.backend = backend
         self.load = load
         self.state = "installing"
@@ -38,6 +40,9 @@ class FakePrep:
 
     def start(self):
         self.starts += 1
+
+    def cancel(self):
+        self.cancels += 1
 
     def finish(self, result):
         self.result = result
@@ -301,3 +306,52 @@ def test_failed_backend_switch_is_retried_on_next_reconfigure(svc):
 
 def test_segments_failed_backend_switch_is_retried_on_next_reconfigure(seg):
     _missing_camera_deps_switch(seg)
+
+
+def _switch_during_decode(service, mod, monkeypatch, result):
+    """The switch lands after the ready check, while the image decodes."""
+    old_processor = result[1]
+    FakePrep.made[0].finish(result)
+
+    def decode(img):
+        service.reconfigure(_config(backend="torch"), service.deps)
+        return np.zeros((4, 4, 3), np.uint8)
+
+    monkeypatch.setattr(mod, "viam_image_to_numpy", decode)
+    with pytest.raises(NotReadyError, match="still preparing the torch backend"):
+        asyncio.run(service.get_detections(object()))
+    old_processor.set_image.assert_not_called()
+
+
+def test_backend_switch_during_decode(svc, monkeypatch):
+    _switch_during_decode(svc, sam3_mod, monkeypatch, ("cpu", MagicMock(), None))
+    assert svc._frame_count == 0  # the old frame is not in the new tracking window
+
+
+def test_segments_backend_switch_during_decode(seg, monkeypatch):
+    _switch_during_decode(seg, seg_mod, monkeypatch, ("cpu", MagicMock()))
+
+
+@pytest.mark.parametrize("name", ["svc", "seg"])
+def test_switch_and_close_cancel_the_preparation(name, request):
+    service = request.getfixturevalue(name)
+    service.reconfigure(_config(backend="torch"), service.deps)
+    old, new = FakePrep.made
+    assert (old.cancels, new.cancels) == (1, 0)
+    assert new.after is old
+    asyncio.run(service.close())
+    assert new.cancels == 1
+
+
+@pytest.mark.parametrize("name", ["svc", "seg"])
+def test_release_closes_the_processor_and_drops_it(name, request):
+    service = request.getfixturevalue(name)
+    processor = MagicMock()
+    models = ("cpu", processor, None) if name == "svc" else ("cpu", processor)
+    prep = FakePrep.made[0]
+    prep.finish(models)
+    asyncio.run(service.get_detections(object()))
+    assert service._processor is processor
+    prep.release(models)
+    processor.close.assert_called_once()
+    assert service._processor is None
