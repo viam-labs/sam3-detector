@@ -1,6 +1,6 @@
 # Dependencies for SAM3_BACKEND=onnx: SAM3 on ONNX Runtime via osam.
 # No torch, no sam3 package, no Hugging Face token.
-viam-sdk==0.83.0
+viam-sdk==0.84.0
 typing-extensions
 numpy>=1.26,<2
 pillow
