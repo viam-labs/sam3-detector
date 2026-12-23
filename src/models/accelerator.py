@@ -15,6 +15,7 @@ resources, which gives them a new CUDA context.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 import traceback
@@ -27,29 +28,32 @@ LOGGER = getLogger(__name__)
 
 ACCELERATOR_LOCK = threading.RLock()
 
-# cudaGetErrorString text for every cudaError that NVIDIA's runtime API reference
-# says needs the process "terminated and relaunched". Errors a restart cannot
-# fix (out of memory, a GPU this torch build does not support) are left out on
-# purpose: exiting on those would only loop.
-CONTEXT_LOST_MARKERS = (
-    "unspecified launch failure",
-    "illegal memory access",
-    "illegal instruction",
-    "misaligned address",
-    "hardware stack error",
-    "invalid program counter",
-    "operation not supported on global/shared address space",
-    "device-side assert",
-    "launch timed out",
-    "tensor memory not completely freed",
-    "invalid access of peer gpu memory",
-    "mps client has been terminated",
-    "error has occured in external entity",
-)
+# Every cudaError whose entry in CUDA's driver_types.h says the process must be
+# terminated and relaunched, with its cudaGetErrorString text. Errors a restart
+# cannot fix (out of memory, a GPU this torch build does not support) are left
+# out on purpose: exiting on those would only loop.
+CONTEXT_LOST_ERRORS = {
+    226: "invalid access of peer gpu memory",
+    700: "illegal memory access",
+    702: "launch timed out",
+    710: "device-side assert triggered",
+    714: "hardware stack error",
+    715: "illegal instruction",
+    716: "misaligned address",
+    717: "operation not supported on global/shared address space",
+    718: "invalid program counter",
+    719: "unspecified launch failure",
+    721: "tensor memory not completely freed",
+    810: "mps client has been terminated",
+    911: "error has occured in external entity",
+}
 
-# How each runtime introduces the cudaGetErrorString text. PyTorch: "CUDA error:
-# <text>" (ROCm: "HIP error"). ONNX Runtime: "CUDA failure <code>: <text>".
-CUDA_ERROR_PREFIXES = ("cuda error", "hip error", "cuda failure")
+# PyTorch: "CUDA error: <text>" (ROCm: "HIP error"), then lines of generic advice
+# that mention device-side assertions whatever the error was. Only the rest of
+# the first line describes the error.
+_TORCH_ERROR = re.compile(r"(cuda|hip) error: ([^\n]*)", re.IGNORECASE)
+# ONNX Runtime: "CUDA failure <code>: <text> ; GPU=0 ; ..."
+_ONNXRUNTIME_ERROR = re.compile(r"cuda failure (\d+):", re.IGNORECASE)
 
 RESTART_EXIT_CODE = 1
 # Long enough for the failing request to return its error and for the log
@@ -75,17 +79,25 @@ def _is_gpu_runtime_error(err: BaseException) -> bool:
     return isinstance(err, RuntimeError) or type(err).__module__.startswith("onnxruntime")
 
 
+def _reports_lost_context(err: BaseException) -> bool:
+    text = str(err)
+    torch_error = _TORCH_ERROR.search(text)
+    if torch_error:
+        # torch.AcceleratorError carries the cudaError code when torch raised it.
+        code = getattr(err, "error_code", None)
+        if torch_error.group(1).lower() == "cuda" and type(code) is int and code > 0:
+            return code in CONTEXT_LOST_ERRORS
+        description = torch_error.group(2).lower()
+        return any(marker in description for marker in CONTEXT_LOST_ERRORS.values())
+    onnxruntime_error = _ONNXRUNTIME_ERROR.search(text)
+    if onnxruntime_error:
+        return int(onnxruntime_error.group(1)) in CONTEXT_LOST_ERRORS
+    return False
+
+
 def is_fatal_accelerator_error(err: BaseException) -> bool:
     """True when `err` means this process can no longer use the GPU."""
-    for link in _error_chain(err):
-        if not _is_gpu_runtime_error(link):
-            continue
-        text = str(link).lower()
-        if not any(prefix in text for prefix in CUDA_ERROR_PREFIXES):
-            continue
-        if any(marker in text for marker in CONTEXT_LOST_MARKERS):
-            return True
-    return False
+    return any(_is_gpu_runtime_error(link) and _reports_lost_context(link) for link in _error_chain(err))
 
 
 def _exit_process() -> None:

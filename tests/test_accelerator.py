@@ -27,6 +27,22 @@ ORT_LAUNCH_FAILURE = (
     "GPU=0 ; hostname=vino2 ; file=cudnn_common.cc ; line=42 ; expr=cudaDeviceSynchronize(); "
 )
 
+# What PyTorch 2.9.1 appends to every CUDA error (c10/cuda/CUDAMiscFunctions.cpp).
+TORCH_ADVICE = (
+    "\nCUDA kernel errors might be asynchronously reported at some other API call, "
+    "so the stacktrace below might be incorrect."
+    "\nFor debugging consider passing CUDA_LAUNCH_BLOCKING=1"
+    "\nCompile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.\n"
+)
+
+
+def torch_error(description: str, code=None) -> RuntimeError:
+    """A CUDA error as PyTorch words it; `code` is torch.AcceleratorError's error_code."""
+    err = RuntimeError(f"CUDA error: {description}{TORCH_ADVICE}")
+    if code is not None:
+        err.error_code = code
+    return err
+
 
 def ort_error(message: str, name: str = "Fail") -> Exception:
     """An exception shaped like onnxruntime's: its own module, not a RuntimeError."""
@@ -71,8 +87,8 @@ def fake_sam3(monkeypatch):
     monkeypatch.setattr(builder_module, "build_sam3_image_model", build_image_model)
     monkeypatch.setattr(processor_module, "Sam3Processor", FakeProcessor)
     monkeypatch.setattr(loader, "resolve_checkpoint_path", lambda: "/fake/sam3.pt")
-    for cache in ("_image_models", "_image_users", "_video_predictors", "_video_users"):
-        monkeypatch.setattr(loader, cache, {})
+    monkeypatch.setattr(loader, "_IMAGE_MODELS", loader._SharedModels("image"))
+    monkeypatch.setattr(loader, "_VIDEO_PREDICTORS", loader._SharedModels("video"))
     return built
 
 
@@ -109,6 +125,58 @@ def test_torch_accelerator_error_is_fatal():
 def test_every_error_nvidia_documents_as_needing_a_relaunch_is_fatal(message):
     """Strings are cudaGetErrorString output from libcudart."""
     assert accelerator.is_fatal_accelerator_error(RuntimeError(f"CUDA error: {message}"))
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "no kernel image is available for execution on the device",
+        "out of memory",
+        "invalid device ordinal",
+    ],
+)
+def test_pytorch_advice_about_device_side_assertions_is_not_the_error(description):
+    """Every PyTorch CUDA error ends with advice that mentions device-side assertions."""
+    assert not accelerator.is_fatal_accelerator_error(torch_error(description))
+    assert not accelerator.is_fatal_accelerator_error(
+        RuntimeError(
+            f"CUDA error: {description}\nDevice-side assertions were explicitly omitted for this error "
+            "check; the error probably arose while initializing the DSA handlers."
+        )
+    )
+
+
+def test_only_the_first_line_of_a_pytorch_error_is_the_error():
+    err = RuntimeError(
+        "CUDA error: out of memory\n"
+        "This can follow an earlier unspecified launch failure or device-side assert triggered in another process."
+    )
+    assert not accelerator.is_fatal_accelerator_error(err)
+
+
+@pytest.mark.parametrize("description", ["device-side assert triggered", "unspecified launch failure"])
+def test_genuine_context_loss_with_pytorch_advice_is_fatal(description):
+    assert accelerator.is_fatal_accelerator_error(torch_error(description))
+
+
+def test_error_code_decides_when_pytorch_provides_one():
+    assert accelerator.is_fatal_accelerator_error(torch_error("some wording a later CUDA uses", code=719))
+    assert not accelerator.is_fatal_accelerator_error(torch_error("unspecified launch failure", code=209))
+    # 0 means torch found a failed kernel without a cudaError; go by the text.
+    assert accelerator.is_fatal_accelerator_error(torch_error("device-side assert triggered", code=0))
+
+
+def test_error_code_is_not_read_as_cuda_on_rocm():
+    err = RuntimeError("HIP error: unspecified launch failure")
+    err.error_code = 2
+    assert accelerator.is_fatal_accelerator_error(err)
+
+
+def test_onnxruntime_goes_by_the_error_code():
+    lost = "[ONNXRuntimeError] : 1 : FAIL : CUDA failure 700: wording a later CUDA uses ; GPU=0 ; "
+    assert accelerator.is_fatal_accelerator_error(ort_error(lost))
+    kept = "[ONNXRuntimeError] : 1 : FAIL : CUDA failure 2: out of memory ; expr=launch failure retry; "
+    assert not accelerator.is_fatal_accelerator_error(ort_error(kept))
 
 
 @pytest.mark.parametrize("name", ["Fail", "RuntimeException", "EPFail"])
@@ -203,8 +271,8 @@ def test_cpu_build_that_needs_cuda_raises_an_actionable_error(fake_sam3, monkeyp
 
     with pytest.raises(AcceleratorRequiredError, match="cannot fall back to cpu"):
         loader.load_image_processor("cpu", "torch")
-    assert loader._image_models == {}
-    assert loader._image_users == {}
+    assert loader._IMAGE_MODELS.models == {}
+    assert loader._IMAGE_MODELS.users == {}
 
 
 def test_two_resources_share_one_image_model(fake_sam3):
@@ -232,11 +300,11 @@ def test_image_model_is_unloaded_when_its_last_user_closes(fake_sam3):
 
     left.close()
     left.close()  # a second close must not take the other resource's share
-    assert loader._image_models["cuda"] is right.model
+    assert loader._IMAGE_MODELS.models["cuda"] is right.model
 
     right.close()
-    assert loader._image_models == {}
-    assert loader._image_users == {}
+    assert loader._IMAGE_MODELS.models == {}
+    assert loader._IMAGE_MODELS.users == {}
 
     loader.load_image_processor("cuda", "torch")
     assert len(fake_sam3) == 2
@@ -252,8 +320,8 @@ def test_failed_processor_build_does_not_keep_the_image_model_loaded(fake_sam3, 
 
     with pytest.raises(ValueError, match="bad threshold"):
         loader.load_image_processor("cuda", "torch")
-    assert loader._image_models == {}
-    assert loader._image_users == {}
+    assert loader._IMAGE_MODELS.models == {}
+    assert loader._IMAGE_MODELS.users == {}
 
 
 def test_video_predictor_is_shared_and_a_failed_load_is_retried(fake_sam3, monkeypatch):
@@ -276,10 +344,10 @@ def test_video_predictor_is_shared_and_a_failed_load_is_retried(fake_sam3, monke
     assert attempts == ["cuda", "cuda"]
 
     loader.release_video_predictor("cuda")
-    assert loader._video_predictors["cuda"] is first
+    assert loader._VIDEO_PREDICTORS.models["cuda"] is first
     loader.release_video_predictor("cuda")
-    assert loader._video_predictors == {}
-    assert loader._video_users == {}
+    assert loader._VIDEO_PREDICTORS.models == {}
+    assert loader._VIDEO_PREDICTORS.users == {}
 
 
 def test_sam3_service_releases_the_video_predictor_when_closing_the_processor_fails(fake_sam3, monkeypatch):
@@ -298,7 +366,7 @@ def test_sam3_service_releases_the_video_predictor_when_closing_the_processor_fa
 
     with pytest.raises(RuntimeError, match="close failed"):
         svc._release_models((device, broken, predictor))
-    assert loader._video_predictors == {}
+    assert loader._VIDEO_PREDICTORS.models == {}
     processor.close()
 
 
@@ -325,12 +393,12 @@ def test_shared_weights_follow_the_preparation_lifecycle(fake_sam3):
 
     left.cancel()
     left.wait_unloaded()
-    assert loader._image_models["cuda"] is right.result.model
+    assert loader._IMAGE_MODELS.models["cuda"] is right.result.model
 
     right.cancel()
     right.wait_unloaded()
-    assert loader._image_models == {}
-    assert loader._image_users == {}
+    assert loader._IMAGE_MODELS.models == {}
+    assert loader._IMAGE_MODELS.users == {}
 
 
 def test_sam3_service_releases_both_shared_models(fake_sam3, monkeypatch):
@@ -345,11 +413,11 @@ def test_sam3_service_releases_both_shared_models(fake_sam3, monkeypatch):
     svc._processor = svc._video_predictor = svc._loaded_from = None
 
     models = svc._load("cuda", "torch")
-    assert set(loader._image_models) == set(loader._video_predictors) == {"cuda"}
+    assert set(loader._IMAGE_MODELS.models) == set(loader._VIDEO_PREDICTORS.models) == {"cuda"}
 
     svc._release_models(models)
-    assert loader._image_models == {}
-    assert loader._video_predictors == {}
+    assert loader._IMAGE_MODELS.models == {}
+    assert loader._VIDEO_PREDICTORS.models == {}
 
 
 class _MasksThatFaultOnReadback:
@@ -449,3 +517,141 @@ def test_onnx_detector_launch_failure_restarts_the_module(exits):
     with pytest.raises(Exception, match="CUDA failure 719"):
         svc._run_image_on_array(np.zeros((80, 100, 3), dtype=np.uint8))
     assert exits.done.wait(timeout=2)
+
+
+def test_launch_failure_while_building_the_processor_restarts_once(fake_sam3, exits, monkeypatch):
+    """Sam3Processor allocates tensors on the device in its constructor."""
+    import sam3.model.sam3_image_processor as processor_module
+
+    def faulting_processor(model, device, confidence_threshold):
+        raise RuntimeError(LAUNCH_FAILURE)
+
+    monkeypatch.setattr(processor_module, "Sam3Processor", faulting_processor)
+    prep = Preparation(
+        "torch",
+        lambda device: loader.load_image_processor(device, "torch"),
+        installed=lambda backend: True,
+        weights=lambda backend, device: None,
+        device=lambda backend: "cuda",
+    )
+    prep.start()
+    assert prep.wait(10)
+
+    assert prep.state == "failed"
+    assert exits.done.wait(timeout=2)
+    assert exits.calls == [1]
+    assert loader._IMAGE_MODELS.users == {}
+
+
+def test_launch_failure_while_loading_the_onnx_model_restarts_once(exits, monkeypatch):
+    import models.onnx_processor as onnx_processor
+
+    def faulting_acquire(device):
+        try:
+            raise ort_error(ORT_LAUNCH_FAILURE)
+        except Exception as err:
+            raise RuntimeError(f"osam could not load 'sam3' on {device}: {err}") from err
+
+    monkeypatch.setattr(onnx_processor, "acquire_client", faulting_acquire)
+    prep = Preparation(
+        "onnx",
+        lambda device: loader.load_image_processor(device, "onnx"),
+        installed=lambda backend: True,
+        weights=lambda backend, device: None,
+        device=lambda backend: "cuda",
+    )
+    prep.start()
+    assert prep.wait(10)
+
+    assert prep.state == "failed"
+    assert exits.done.wait(timeout=2)
+    assert exits.calls == [1]
+
+
+def test_releasing_an_image_processor_does_not_wait_for_a_video_load(fake_sam3, monkeypatch):
+    """The release runs on the one inference thread; a stall there stalls every service."""
+    from models import common
+
+    building, resume = threading.Event(), threading.Event()
+
+    class SlowPredictor:
+        def __init__(self, device, backend):
+            building.set()
+            assert resume.wait(10)
+
+    monkeypatch.setattr(loader, "DeviceAwareSam3VideoPredictor", SlowPredictor)
+    leaving = loader.load_image_processor("cuda", "torch")
+    staying = loader.load_image_processor("cuda", "torch")
+    video_load = threading.Thread(target=loader.load_video_predictor, args=("cuda",))
+    video_load.start()
+    try:
+        assert building.wait(10)
+        common.submit_inference(leaving.close)
+        unrelated = common._INFERENCE_EXECUTOR.submit(lambda: "inference ran")
+        assert unrelated.result(timeout=5) == "inference ran"
+        assert not resume.is_set()
+        assert loader._IMAGE_MODELS.users == {"cuda": 1}
+    finally:
+        resume.set()
+        video_load.join(10)
+    staying.close()
+
+
+def test_fault_first_seen_while_closing_the_video_session_restarts_the_module(exits, tmp_path):
+    """Upstream session cleanup can synchronize CUDA, which is where an async fault surfaces."""
+
+    def handle_request(request):
+        if request["type"] == "close_session":
+            raise RuntimeError(LAUNCH_FAILURE)
+        return {"session_id": "s"}
+
+    predictor = MagicMock()
+    predictor.handle_request.side_effect = handle_request
+    predictor.handle_stream_request.return_value = []
+    processor = MagicMock()
+    svc = Sam3.__new__(Sam3)
+    svc._device = "cpu"
+    svc._label = "cup"
+    svc._confidence_threshold = 0.5
+    svc._initial_point = None
+    svc._processor = processor
+    svc._video_predictor = predictor
+    svc._use_video = True
+    svc._frame_dir = str(tmp_path)
+    svc._frame_count = 0
+    svc._window_start = 0
+    svc._frames_since_propagation = 0
+    svc._propagation_interval = 1
+    svc._max_frames = 300
+    svc._detections = {}
+    svc._last_detections = []
+
+    with pytest.raises(RuntimeError, match="unspecified launch failure"):
+        svc._detect_frame(np.zeros((80, 100, 3), dtype=np.uint8))
+    processor.set_image.assert_not_called()
+    assert exits.done.wait(timeout=2)
+    assert exits.calls == [1]
+
+
+def test_ordinary_failure_while_closing_the_video_session_is_only_logged(exits, tmp_path):
+    def handle_request(request):
+        if request["type"] == "close_session":
+            raise KeyError("no such session")
+        return {"session_id": "s"}
+
+    predictor = MagicMock()
+    predictor.handle_request.side_effect = handle_request
+    predictor.handle_stream_request.return_value = []
+    svc = Sam3.__new__(Sam3)
+    svc._device = "cpu"
+    svc._label = "cup"
+    svc._confidence_threshold = 0.5
+    svc._initial_point = None
+    svc._video_predictor = predictor
+    svc._frame_dir = str(tmp_path)
+    svc._window_start = 0
+    svc._detections = {}
+    svc._last_detections = []
+
+    svc._propagate_window(100, 80)
+    assert not exits.done.wait(timeout=0.1)

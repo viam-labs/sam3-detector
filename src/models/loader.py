@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import inspect
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from viam.logging import getLogger
 
@@ -30,48 +30,65 @@ from models.common import (
 LOGGER = getLogger(__name__)
 
 
-# Keyed by device and counted per user: the last service to leave the PyTorch
-# backend unloads the weights. Not the inference lock, so loading a model does
-# not stall a service that is already running.
-_MODELS_LOCK = threading.Lock()
-_image_models: Dict[str, Any] = {}
-_image_users: Dict[str, int] = {}
-_video_predictors: Dict[str, "DeviceAwareSam3VideoPredictor"] = {}
-_video_users: Dict[str, int] = {}
+class _SharedModels:
+    """One model per device, counted per user; the last user unloads it.
+
+    Each device has its own lock, held while its model loads, so two services
+    starting together load one copy. The image model and the video predictor
+    use separate instances: releasing one never waits for the other to load.
+    """
+
+    def __init__(self, what: str):
+        self._what = what
+        self._guard = threading.Lock()
+        self._locks: Dict[str, threading.Lock] = {}
+        self.models: Dict[str, Any] = {}
+        self.users: Dict[str, int] = {}
+
+    def _lock(self, device: str) -> threading.Lock:
+        with self._guard:
+            return self._locks.setdefault(device, threading.Lock())
+
+    def acquire(self, device: str, build: Callable[[], Any]) -> Any:
+        """Return the model for `device`, building it for the first user. A failed build is not cached."""
+        with self._lock(device):
+            model = self.models.get(device)
+            if model is None:
+                model = build()
+                self.models[device] = model
+            else:
+                LOGGER.debug(f"Reusing the SAM3 {self._what} model already loaded on {device}")
+            self.users[device] = self.users.get(device, 0) + 1
+            return model
+
+    def release(self, device: str) -> None:
+        """Undo one acquire()."""
+        with self._lock(device):
+            self.users[device] -= 1
+            if self.users[device] == 0:
+                del self.users[device]
+                del self.models[device]
 
 
-def _acquire_image_model(device: str):
-    """Return the shared SAM3 image model for `device`, loading it for the first user."""
-    with _MODELS_LOCK, restart_on_lost_context():
-        model = _image_models.get(device)
-        if model is None:
-            from sam3.model_builder import build_sam3_image_model
-
-            checkpoint_path = resolve_checkpoint_path()
-            LOGGER.debug(f"Loading SAM3 image model (checkpoint={checkpoint_path}) on {device}")
-            try:
-                model = build_sam3_image_model(
-                    checkpoint_path=checkpoint_path,
-                    load_from_HF=False,
-                    device=device,
-                    eval_mode=True,
-                    enable_segmentation=True,
-                )
-            except Exception as err:
-                raise wrap_model_build_error(err, device) from err
-            _image_models[device] = model
-        else:
-            LOGGER.debug(f"Reusing the SAM3 image model already loaded on {device}")
-        _image_users[device] = _image_users.get(device, 0) + 1
-        return model
+_IMAGE_MODELS = _SharedModels("image")
+_VIDEO_PREDICTORS = _SharedModels("video")
 
 
-def _release(models: Dict[str, Any], users: Dict[str, int], device: str) -> None:
-    with _MODELS_LOCK:
-        users[device] -= 1
-        if users[device] == 0:
-            del users[device]
-            del models[device]
+def _build_image_model(device: str):
+    from sam3.model_builder import build_sam3_image_model
+
+    checkpoint_path = resolve_checkpoint_path()
+    LOGGER.debug(f"Loading SAM3 image model (checkpoint={checkpoint_path}) on {device}")
+    try:
+        return build_sam3_image_model(
+            checkpoint_path=checkpoint_path,
+            load_from_HF=False,
+            device=device,
+            eval_mode=True,
+            enable_segmentation=True,
+        )
+    except Exception as err:
+        raise wrap_model_build_error(err, device) from err
 
 
 class _ReleaseOnce:
@@ -83,7 +100,7 @@ class _ReleaseOnce:
     def __call__(self) -> None:
         device, self._device = self._device, None
         if device is not None:
-            _release(_image_models, _image_users, device)
+            _IMAGE_MODELS.release(device)
 
 
 def load_image_processor(device: str, backend: str, confidence_threshold: float = 0.5):
@@ -94,19 +111,22 @@ def load_image_processor(device: str, backend: str, confidence_threshold: float 
     threshold. Only the weights behind it are shared. Either kind has a
     `close()` that gives up this resource's use of the weights.
     """
-    if backend == "onnx":
-        from models.onnx_processor import OsamProcessor, acquire_client, release_client
+    # Both branches touch the GPU: osam loads its sessions, and Sam3Processor
+    # allocates tensors on the device in its constructor.
+    with restart_on_lost_context():
+        if backend == "onnx":
+            from models.onnx_processor import OsamProcessor, acquire_client, release_client
 
-        return OsamProcessor(acquire_client(device), confidence_threshold, release=lambda: release_client(device))
+            return OsamProcessor(acquire_client(device), confidence_threshold, release=lambda: release_client(device))
 
-    from sam3.model.sam3_image_processor import Sam3Processor
+        from sam3.model.sam3_image_processor import Sam3Processor
 
-    model = _acquire_image_model(device)
-    try:
-        processor = Sam3Processor(model, device=device, confidence_threshold=confidence_threshold)
-    except BaseException:
-        _release(_image_models, _image_users, device)
-        raise
+        model = _IMAGE_MODELS.acquire(device, lambda: _build_image_model(device))
+        try:
+            processor = Sam3Processor(model, device=device, confidence_threshold=confidence_threshold)
+        except BaseException:
+            _IMAGE_MODELS.release(device)
+            raise
     processor.close = _ReleaseOnce(device)
     return processor
 
@@ -211,20 +231,13 @@ def load_video_predictor(device: str, backend: str = "torch") -> Optional[Any]:
     wrapper, so this can raise on mps/cpu; callers should fall back to the
     image processor if it does. A failed load is not cached.
     """
-    with _MODELS_LOCK, restart_on_lost_context():
-        predictor = _video_predictors.get(device)
-        if predictor is None:
-            predictor = DeviceAwareSam3VideoPredictor(device=device, backend=backend)
-            _video_predictors[device] = predictor
-        else:
-            LOGGER.debug(f"Reusing the SAM3 video model already loaded on {device}")
-        _video_users[device] = _video_users.get(device, 0) + 1
-        return predictor
+    with restart_on_lost_context():
+        return _VIDEO_PREDICTORS.acquire(device, lambda: DeviceAwareSam3VideoPredictor(device=device, backend=backend))
 
 
 def release_video_predictor(device: str) -> None:
     """Undo one load_video_predictor(); the last user unloads the model."""
-    _release(_video_predictors, _video_users, device)
+    _VIDEO_PREDICTORS.release(device)
 
 
 def video_predictor_supported(device: str, backend: str) -> bool:

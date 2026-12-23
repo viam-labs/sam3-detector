@@ -173,7 +173,8 @@ shows as ready. The module recognizes these on both backends:
 When it sees one it logs the error with its traceback, returns the error to the
 caller, and exits about a second later. viam-server restarts the module and
 re-adds its services with a new CUDA context, so expect one failed call
-followed by a model reload.
+followed by a model reload. Frames the `sam3` tracker had saved to the temp
+directory are removed when the module next starts.
 
 Out-of-memory errors and errors from an unsupported GPU do not trigger a
 restart, because a restart would not fix them. On ONNX Runtime, cuDNN, cuBLAS

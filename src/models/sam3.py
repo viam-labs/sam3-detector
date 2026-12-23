@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
 import threading
 from typing import ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -54,6 +53,7 @@ from models.common import (
     sam3_amp_context,
     viam_image_to_numpy,
 )
+from models.frames import new_frame_dir
 from models.loader import (
     load_image_processor,
     load_video_predictor,
@@ -119,7 +119,7 @@ class Sam3(Vision, EasyResource):
         instance._frames_since_propagation = 0
         instance._frame_dir = None
         instance._apply_config(config, dependencies)
-        instance._frame_dir = tempfile.mkdtemp(prefix="sam3_frames_")
+        instance._frame_dir = new_frame_dir()
         instance._start_preparation(instance._choice)
         return instance
 
@@ -274,7 +274,7 @@ class Sam3(Vision, EasyResource):
             self._frames_since_propagation = 0
             if self._frame_dir and os.path.isdir(self._frame_dir):
                 shutil.rmtree(self._frame_dir, ignore_errors=True)
-            self._frame_dir = tempfile.mkdtemp(prefix="sam3_frames_")
+            self._frame_dir = new_frame_dir()
 
     @classmethod
     def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
@@ -313,7 +313,7 @@ class Sam3(Vision, EasyResource):
         keep_count = self._max_frames
         drop_count = window_size - keep_count
         new_start = self._window_start + drop_count
-        new_dir = tempfile.mkdtemp(prefix="sam3_frames_")
+        new_dir = new_frame_dir()
         for new_idx in range(keep_count):
             old_idx = drop_count + new_idx
             old_path = os.path.join(self._frame_dir, f"{old_idx}.jpg")
@@ -409,6 +409,10 @@ class Sam3(Vision, EasyResource):
             try:
                 predictor.handle_request(dict(type="close_session", session_id=session_id))
             except Exception as err:
+                # Upstream cleanup can synchronize CUDA, so a fault from the
+                # propagation above may first surface here.
+                if is_fatal_accelerator_error(err):
+                    raise
                 LOGGER.debug(f"close_session: {err}")
 
     def _detect_frame(self, image_np: np.ndarray) -> List[Detection]:
@@ -607,7 +611,7 @@ class Sam3(Vision, EasyResource):
             with self._lock:
                 if self._frame_dir:
                     shutil.rmtree(self._frame_dir, ignore_errors=True)
-                    self._frame_dir = tempfile.mkdtemp(prefix="sam3_frames_")
+                    self._frame_dir = new_frame_dir()
                 self._frame_count = 0
                 self._window_start = 0
                 self._frames_since_propagation = 0
