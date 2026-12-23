@@ -7,9 +7,9 @@ the ONNX backend needs. No torch or sam3 imports.
 
 from __future__ import annotations
 
-import functools
 import os
 import threading
+from typing import Callable, Dict, Optional
 
 import numpy as np
 
@@ -20,9 +20,35 @@ MODEL = "sam3"
 _LOCK = threading.Lock()
 
 
-@functools.cache
-def get_client(device: str):
-    """One in-process osam runtime per device, shared by both services."""
+# One in-process osam runtime per device, shared by both services. Held while a
+# client loads or closes, so two services starting together load one model, and
+# a new load never overlaps the memory of one being closed.
+_CLIENTS_LOCK = threading.Lock()
+_CLIENTS: Dict[str, object] = {}
+_USERS: Dict[str, int] = {}
+
+
+def acquire_client(device: str):
+    """Return the shared client for device, loading it for the first user."""
+    with _CLIENTS_LOCK:
+        if device not in _CLIENTS:
+            _CLIENTS[device] = _create_client(device)
+        _USERS[device] = _USERS.get(device, 0) + 1
+        return _CLIENTS[device]
+
+
+def release_client(device: str) -> None:
+    """Undo one acquire_client(); the last user unloads the model."""
+    with _CLIENTS_LOCK:
+        _USERS[device] -= 1
+        if _USERS[device] == 0:
+            del _USERS[device]
+            client = _CLIENTS.pop(device)
+            with _LOCK:
+                client.close()
+
+
+def _create_client(device: str):
     import onnxruntime
     import osam
     from loguru import logger
@@ -80,10 +106,18 @@ def _match_threads_to_cpu_affinity(onnxruntime) -> None:
 
 
 class OsamProcessor:
-    def __init__(self, client, confidence_threshold: float = 0.5):
+    def __init__(self, client, confidence_threshold: float = 0.5, release: Optional[Callable[[], None]] = None):
         self._client = client
+        self._release = release
         # Plain attribute: reconfigure() assigns it directly.
         self.confidence_threshold = confidence_threshold
+
+    def close(self) -> None:
+        """Drop this processor's use of the shared client. Safe to call twice."""
+        with _LOCK:
+            client, self._client = self._client, None
+        if client is not None and self._release is not None:
+            self._release()
 
     def set_image(self, pil) -> dict:
         return {"image": np.asarray(pil.convert("RGB"))}
@@ -92,6 +126,8 @@ class OsamProcessor:
         image = state["image"]
         height, width = image.shape[:2]
         with _LOCK:
+            if self._client is None:  # segment() on a closed client would load it again
+                raise RuntimeError("this SAM3 processor was closed")
             annotations = self._client.segment(
                 MODEL,
                 image,

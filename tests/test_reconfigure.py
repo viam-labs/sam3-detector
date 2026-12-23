@@ -14,6 +14,7 @@ from viam.resource.manager import ResourceManager
 from viam.services.vision import Vision
 
 import sdk_reconfigure
+from models.backend import BackendChoice
 from models.sam3 import Sam3
 from models.sam3_segments import Sam3Segments
 
@@ -154,6 +155,8 @@ def _bare_sam3():
     svc = Sam3.__new__(Sam3)
     svc.name = "sam3-segmenter-left"
     svc._lock = threading.Lock()
+    svc._choice = BackendChoice("onnx", "default")
+    svc._prep = svc._loaded_from = SimpleNamespace(state="ready")
     svc._detections = {1: ["stale"]}
     svc._last_detections = ["stale"]
     svc._frame_count = 4
@@ -169,6 +172,8 @@ def _bare_sam3():
     svc._initial_point = None
     svc._processor = SimpleNamespace(confidence_threshold=0.5)
     svc._video_predictor = object()
+    svc._choice = BackendChoice("onnx", "default")
+    svc._prep = SimpleNamespace(state="ready")
     return svc
 
 
@@ -198,6 +203,8 @@ def test_segments_reconfigure_swaps_dependencies_and_keeps_processor():
     svc = Sam3Segments.__new__(Sam3Segments)
     svc.name = "sam3-segmenter-left"
     svc._lock = threading.Lock()
+    svc._choice = BackendChoice("onnx", "default")
+    svc._prep = svc._loaded_from = SimpleNamespace(state="ready")
     svc._camera = object()
     svc._camera_name = "old"
     svc._label = "cup"
@@ -232,6 +239,8 @@ def test_segments_reconfigure_keeps_optional_detector():
     svc = Sam3Segments.__new__(Sam3Segments)
     svc.name = "sam2-segmenter-right"
     svc._lock = threading.Lock()
+    svc._choice = BackendChoice("onnx", "default")
+    svc._prep = svc._loaded_from = SimpleNamespace(state="ready")
     svc._processor = None
     svc._robot_client = object()
     camera = object()

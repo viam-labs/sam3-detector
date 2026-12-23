@@ -46,15 +46,16 @@ viam module reload --part-id=<part-id-of-the-linux-machine>
 ```
 
 That cloud job now packages **source** (seconds, not a 5 GB PyInstaller bundle).
-On the robot, `first_run.sh` then runs `./setup.sh` and downloads `sam3.pt` with
-`HF_TOKEN` (module startup cannot: viam-server’s 2-minute resource timeout).
-See [Hugging Face access](#hugging-face-access).
+On the robot, `first_run.sh` then runs `./setup.sh base`. Each service installs its backend and
+downloads its weights in the background after it starts (viam-server’s 2-minute resource timeout
+rules out doing it inside startup); watch `status.state`. The torch backend downloads `sam3.pt`
+with `HF_TOKEN`. See [Backends](#backends) and [Hugging Face access](#hugging-face-access).
 
 If the tree is **already** on the robot with a venv (skip the cloud builder):
 
 ```bash
 cd ~/viam/sam3-detector
-./setup.sh && ./login_hf.sh && ./download_checkpoint.sh
+./setup.sh base && ./setup.sh torch && ./login_hf.sh && ./download_checkpoint.sh
 viam module reload-local --part-id=<part-id> --no-build
 ```
 
@@ -67,6 +68,8 @@ PyInstaller CUDA bundle (optional, for registry publish): `make module`.
 
 ## Hugging Face access
 
+Only `backend: torch` needs this; the default ONNX backend uses no token.
+
 SAM 3 checkpoints are **gated**. Request access at
 [facebook/sam3](https://huggingface.co/facebook/sam3) and wait for Meta's email.
 
@@ -75,11 +78,11 @@ The robot 401s unless you send a token or the weights. Do **one** of:
 
 **1. Module env var (recommended)** — in the Viam app, on the `sam3-detector`
 module card, add environment variable `HF_TOKEN` = a Hugging Face **Read**
-token. `first_run.sh` reads it and downloads `sam3.pt` (the detector loads
-that local file only). See `local-module.example.json`.
+token. With `backend: torch` the service reads it and downloads `sam3.pt` on
+first start (the detector loads that local file only). See `local-module.example.json`.
 
-If first-run already succeeded without weights, delete the `.first_run_succeeded`
-marker next to the module so the script runs again.
+If the first start failed without weights, fix the token (changing the module environment restarts the module, which
+retries) or change the service config; the failed preparation is retried.
 
 **2. `hf_token` file** — copy `hf_token.example` to `hf_token`, paste the
 token, then reload. That file is **not** gitignored so reload copies it.
@@ -106,20 +109,25 @@ cd ~/viam/sam3-detector
 PYTHONPATH=src python -m pytest tests -q
 ```
 
-## ONNX backend (no Hugging Face token, no PyTorch) — experimental
+## Backends
 
-Set the module environment variable `SAM3_BACKEND=onnx` (CONFIGURE → module →
-Environment). `first_run.sh` then installs [osam](https://github.com/wkentaro/osam)
-with ONNX Runtime instead of PyTorch and pulls community ONNX exports of SAM3
-(fp16 on NVIDIA, fp32 on CPU) — no `HF_TOKEN` required.
+Set `backend` on the service attribute: `onnx` (the default) or `torch`.
 
+- **`onnx`** installs [osam](https://github.com/wkentaro/osam) with ONNX Runtime and pulls community ONNX exports of SAM3 (fp16 on NVIDIA, fp32 on CPU). No `HF_TOKEN`, no PyTorch.
+- **`torch`** is for CUDA video tracking on `sam3`; it needs `HF_TOKEN` (see [Hugging Face access](#hugging-face-access)).
+- `SAM3_BACKEND` (module environment) still works but is deprecated; the attribute wins when both are set.
+- The first start installs the backend and downloads weights in the background, so the service answers `status` right away. Watch `status.state` (`installing`, `downloading weights`, `loading`, `ready`, `failed`); detection calls fail with a "still preparing" error until it is `ready`.
+- To switch, change `backend`; no need to delete `.first_run_succeeded`. A failed preparation is retried on the next reconfigure.
 - GPU: linux/amd64 with an NVIDIA driver, and NVIDIA Jetson (detected by `/etc/nv_tegra_release`), both via `onnxruntime-gpu` (CUDA 13, driver >= 580). Everything else runs on CPU.
   Validated on an L4 and on a Jetson Thor (JetPack 7): about 0.1 s per frame after a one-time warm-up of a few seconds. On the Thor's CPU, a single frame takes minutes.
-- Both models work (text-prompt detections and masks). The CUDA video-tracking path is not available; `sam3` runs per frame.
-- Switching an existing install: delete `.first_run_succeeded` next to the module so first-run runs again; it rebuilds `.venv` for the new backend, so no PyTorch packages are left behind.
-- `do_command({"command": "status"})` reports `backend`, `onnxruntime_version` and `providers`.
+- With `onnx`, both models work (text-prompt detections and masks), but the CUDA video-tracking path is not available; `sam3` runs per frame.
+- `do_command({"command": "status"})` reports `state`, `error`, `backend`, `backend_source`, and the runtime info (`onnxruntime_version`, `providers`) once ready.
 
-The weights are a third-party export of Meta's SAM3 (SAM License). Treat this as a prototype.
+### Upgrading
+
+Configs without `backend` now move from PyTorch to ONNX; on CUDA that means losing video tracking until you add `"backend": "torch"`.
+
+The ONNX weights are a third-party export of Meta's SAM3 (SAM License). Treat this as a prototype.
 
 ## Device selection
 
@@ -145,7 +153,7 @@ will never use a GPU no matter what hardware is present. The published
 
 ```bash
 cd ~/viam/sam3-detector
-./setup.sh                          # venv + platform torch + deps
+./setup.sh base && ./setup.sh torch   # venv + platform torch + deps
 PYTHONPATH=src python -m pytest tests -q
 ```
 

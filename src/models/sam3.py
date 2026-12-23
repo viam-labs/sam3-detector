@@ -37,6 +37,13 @@ from viam.resource.types import Model, ModelFamily
 from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
+from models.backend import (
+    BackendChoice,
+    forget_backend,
+    note_backend_in_use,
+    resolve_backend,
+    validate_backend,
+)
 from models.boxes import RawDetection, detections_from_processor_state, detections_from_video_outputs
 from models.common import (
     SAM3_MODEL_ID,
@@ -44,11 +51,10 @@ from models.common import (
     run_inference,
     runtime_info,
     sam3_amp_context,
-    select_device,
     viam_image_to_numpy,
-    warm_up_inference,
 )
 from models.loader import load_image_processor, load_video_predictor, video_predictor_supported
+from models.prepare import Preparation
 
 LOGGER = getLogger(__name__)
 
@@ -80,6 +86,9 @@ class Sam3(Vision, EasyResource):
     _use_video: bool = False
     _processor: object = None
     _video_predictor: object = None
+    _choice: BackendChoice
+    _prep: Preparation
+    _loaded_from: Optional[Preparation] = None  # the preparation _processor came from
 
     _frame_dir: Optional[str] = None
     _frame_count: int = 0
@@ -96,6 +105,7 @@ class Sam3(Vision, EasyResource):
     def new(cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> Self:
         instance = super().new(config, dependencies)
         instance._lock = threading.Lock()
+        instance._choice = resolve_backend(config.attributes.fields)
         instance._detections = {}
         instance._last_detections = []
         instance._frame_count = 0
@@ -104,40 +114,101 @@ class Sam3(Vision, EasyResource):
         instance._frame_dir = None
         instance._apply_config(config, dependencies)
         instance._frame_dir = tempfile.mkdtemp(prefix="sam3_frames_")
-        instance._device = select_device()
-        instance._use_video = video_predictor_supported(instance._device)
+        instance._start_preparation(instance._choice)
+        return instance
 
+    def _start_preparation(self, choice: BackendChoice, replaces: Optional[Preparation] = None) -> None:
+        """Install, download and load in the background; new()/reconfigure() return at once."""
+        backend = choice.name
+        with self._lock:
+            self._choice = choice
+            self._processor = None
+            self._video_predictor = None
+            self._use_video = False
+            self._loaded_from = None
+            self._prep = Preparation(
+                backend,
+                lambda device: self._load(device, backend),
+                warm_up=lambda models: self._warm_up(models[1], models[0], backend),
+                release=self._release_models,
+                after=replaces,
+            )
+        if replaces is not None:
+            replaces.cancel()
+        note_backend_in_use(self.name, backend)
+        LOGGER.info(
+            f"Using the {backend} backend ({choice.source}); "
+            f'set "backend": "onnx" or "torch" on the service to change it'
+        )
+        self._prep.start()
+
+    def _load(self, device: str, backend: str) -> Tuple[str, object, Optional[object]]:
+        """Load the models; runs on the preparation thread."""
+        use_video = video_predictor_supported(device, backend)
         # Image processor is always loaded: it is the CPU/MPS path and the
         # per-frame fallback if video propagation fails.
-        instance._processor = load_image_processor(
-            instance._device, confidence_threshold=instance._confidence_threshold
-        )
-        instance._video_predictor = None
-        if instance._use_video:
+        processor = load_image_processor(device, backend, confidence_threshold=self._confidence_threshold)
+        video_predictor = None
+        if use_video:
             try:
-                instance._video_predictor = load_video_predictor(instance._device)
+                video_predictor = load_video_predictor(device, backend)
                 LOGGER.info("SAM3 video predictor loaded (text-prompt tracking)")
             except Exception as err:
                 LOGGER.warning(
                     f"SAM3 video predictor failed to load ({err}); falling back to per-frame image detection"
                 )
-                instance._use_video = False
-                instance._video_predictor = None
         else:
-            LOGGER.info(f"SAM3 per-frame image detector loaded on {instance._device} (video tracking requires CUDA)")
-        # After both models load, so warm-up GPU work does not overlap the
-        # video predictor load.
-        warm_up_inference(instance._warm_up, "the SAM3 image model")
-        return instance
+            LOGGER.info(f"SAM3 per-frame image detector loaded on {device} (video tracking requires CUDA)")
+        return device, processor, video_predictor
+
+    def _release_models(self, models: Tuple[str, object, Optional[object]]) -> None:
+        """Drop models this service stopped using; runs on the inference thread."""
+        processor = models[1]
+        with self._lock:
+            if self._processor is processor:  # closed, not switched
+                self._processor = self._video_predictor = self._loaded_from = None
+        if hasattr(processor, "close"):
+            processor.close()
+
+    def _adopt_ready_models(self) -> None:
+        """Lock held, on the inference thread: raise NotReadyError unless the current
+        preparation is ready, then adopt its models.
+
+        Call it in the same locked block as the inference: a backend switch
+        anywhere before that is seen here, and one after it waits for the lock.
+        """
+        prep = self._prep
+        prep.require_ready()
+        if self._loaded_from is prep:
+            return
+        device, processor, video_predictor = prep.result
+        self._device = device
+        self._processor = processor
+        self._video_predictor = video_predictor
+        self._use_video = video_predictor is not None
+        if hasattr(processor, "confidence_threshold"):
+            processor.confidence_threshold = self._confidence_threshold
+        self._loaded_from = prep
 
     def reconfigure(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> None:
-        """Swap in new dependency clients and keep the loaded SAM3 weights.
+        """Swap in new dependency clients and keep the loaded SAM3 weights
+        (a changed backend, or a failed preparation, starts a new background one).
 
         viam-server calls this when the camera (or any other dependency)
         reconfigures. Reloading the checkpoint here would time out the rebuild
         and leave the service failed until the module process restarts.
         """
+        choice = resolve_backend(config.attributes.fields)
+        restart = choice.name != self._choice.name or self._prep.state == "failed"
+        # Apply first: if it raises, the next reconfigure must still see the switch.
         self._apply_config(config, dependencies)
+        if restart:
+            self._start_preparation(choice, replaces=self._prep)
+            # After the switch, so a call still in flight cannot save a frame
+            # from before it into the new window.
+            self._reset_tracking_state()
+            return
+        self._choice = choice
         self._reset_tracking_state()
         LOGGER.info(f"Reconfigured {self.name} with camera {self._camera_name!r} without reloading the SAM3 model")
 
@@ -198,6 +269,7 @@ class Sam3(Vision, EasyResource):
     @classmethod
     def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
         attrs = config.attributes.fields
+        validate_backend(attrs)
         if "camera_name" not in attrs or not attrs["camera_name"].string_value:
             raise ValueError("camera_name is required")
         if "label" not in attrs or not attrs["label"].string_value:
@@ -243,11 +315,18 @@ class Sam3(Vision, EasyResource):
         self._window_start = new_start
         LOGGER.debug(f"Compacted window: dropped {drop_count} frames, keeping {keep_count}")
 
-    def _run_image_on_array(self, image_np: np.ndarray) -> List[Detection]:
+    def _run_image_on_array(
+        self,
+        image_np: np.ndarray,
+        processor: object = None,
+        device: Optional[str] = None,
+        backend: Optional[str] = None,
+    ) -> List[Detection]:
+        processor = processor or self._processor
         pil = numpy_to_pil(image_np)
-        with sam3_amp_context(self._device):
-            state = self._processor.set_image(pil)
-            state = self._processor.set_text_prompt(self._label, state)
+        with sam3_amp_context(device or self._device, backend or self._choice.name):
+            state = processor.set_image(pil)
+            state = processor.set_text_prompt(self._label, state)
         raw = detections_from_processor_state(state, self._label, min_score=self._confidence_threshold)
         return [_to_viam(d) for d in raw]
 
@@ -342,14 +421,16 @@ class Sam3(Vision, EasyResource):
     ) -> List[Detection]:
         return await run_inference(self._detect_image, image)
 
-    def _warm_up(self) -> None:
+    def _warm_up(self, processor: object, device: str, backend: str) -> None:
         with self._lock:
-            self._run_image_on_array(np.zeros((480, 640, 3), dtype=np.uint8))
+            self._run_image_on_array(np.zeros((480, 640, 3), dtype=np.uint8), processor, device, backend)
 
     def _detect_image(self, image: ViamImage) -> List[Detection]:
         """Decode and detect; runs on the inference thread."""
+        self._prep.require_ready()  # before paying for the decode
         image_np = viam_image_to_numpy(image)
         with self._lock:
+            self._adopt_ready_models()
             return self._detect_frame(image_np)
 
     async def get_detections_from_camera(
@@ -438,6 +519,8 @@ class Sam3(Vision, EasyResource):
         )
 
     async def close(self):
+        forget_backend(self.name)  # an in-flight preparation is a daemon thread
+        self._prep.cancel()
         # After any in-flight detection, which may be writing frames here.
         await run_inference(self._remove_frame_dir)
 
@@ -492,6 +575,7 @@ class Sam3(Vision, EasyResource):
 
         if cmd == "reprocess":
             with self._lock:
+                self._adopt_ready_models()
                 if self._use_video and self._video_predictor is not None:
                     self._run_video_propagation()
                     n = len(self._detections)
@@ -518,6 +602,12 @@ class Sam3(Vision, EasyResource):
         return {"error": f"unknown command: {cmd}"}
 
     def _status(self) -> Mapping[str, ValueTypes]:
+        prep = self._prep
+        status = dict(prep.status())
+        if prep.state == "ready":  # importing the runtime before then would block the loop
+            status.update(runtime_info(self._choice.name))
+            status["device"] = prep.result[0]
+            status["use_video"] = prep.result[2] is not None
         return {
             "total_frames_received": float(self._frame_count),
             "window_size": float(self._frame_count - self._window_start),
@@ -525,11 +615,11 @@ class Sam3(Vision, EasyResource):
             # list() copies the values in one step under the GIL: the worker may be
             # adding frames while status answers on the loop thread.
             "detections_cached": float(sum(len(v) for v in list(self._detections.values()))),
-            "device": self._device,
             "model_name": SAM3_MODEL_ID,
             "label": self._label,
             "confidence_threshold": float(self._confidence_threshold),
-            "use_video": self._use_video,
             "propagation_interval": float(self._propagation_interval),
-            **runtime_info(),
+            "backend": self._choice.name,
+            "backend_source": self._choice.source,
+            **status,
         }
