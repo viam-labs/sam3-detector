@@ -44,6 +44,7 @@ from viam.rpc.dial import DialOptions
 from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
+from models.accelerator import accelerator_guard
 from models.backend import (
     BackendChoice,
     forget_backend,
@@ -352,14 +353,17 @@ class Sam3Segments(Vision, EasyResource):
         """
         processor = processor or self._processor
         pil = numpy_to_pil(color_np)
-        with self._lock:
+        with self._lock, accelerator_guard():
             with sam3_amp_context(device or self._device, backend or self._choice.name):
                 state = processor.set_image(pil)
                 state = processor.set_text_prompt(self._label, state)
 
-        dets = detections_from_processor_state(state, self._label, min_score=self._confidence_threshold)
-        # as_numpy handles torch tensors (incl. bf16) and plain arrays alike.
-        arr = as_numpy(state.get("masks"))
+            # Read back inside the guard: CUDA reports a kernel fault at the
+            # copy to the CPU, not at the forward pass that caused it.
+            dets = detections_from_processor_state(state, self._label, min_score=self._confidence_threshold)
+            # as_numpy handles torch tensors (incl. bf16) and plain arrays alike.
+            arr = as_numpy(state.get("masks"))
+
         if arr is not None and arr.ndim == 2:
             arr = arr[None, ...]
         masks: List[np.ndarray] = []

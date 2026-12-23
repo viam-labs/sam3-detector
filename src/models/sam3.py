@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
 import threading
 from typing import ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -37,6 +36,7 @@ from viam.resource.types import Model, ModelFamily
 from viam.services.vision import CaptureAllResult, Vision
 from viam.utils import ValueTypes
 
+from models.accelerator import accelerator_guard, is_fatal_accelerator_error
 from models.backend import (
     BackendChoice,
     forget_backend,
@@ -53,7 +53,13 @@ from models.common import (
     sam3_amp_context,
     viam_image_to_numpy,
 )
-from models.loader import load_image_processor, load_video_predictor, video_predictor_supported
+from models.frames import new_frame_dir
+from models.loader import (
+    load_image_processor,
+    load_video_predictor,
+    release_video_predictor,
+    video_predictor_supported,
+)
 from models.prepare import Preparation
 
 LOGGER = getLogger(__name__)
@@ -113,7 +119,7 @@ class Sam3(Vision, EasyResource):
         instance._frames_since_propagation = 0
         instance._frame_dir = None
         instance._apply_config(config, dependencies)
-        instance._frame_dir = tempfile.mkdtemp(prefix="sam3_frames_")
+        instance._frame_dir = new_frame_dir()
         instance._start_preparation(instance._choice)
         return instance
 
@@ -167,8 +173,12 @@ class Sam3(Vision, EasyResource):
         with self._lock:
             if self._processor is processor:  # closed, not switched
                 self._processor = self._video_predictor = self._loaded_from = None
-        if hasattr(processor, "close"):
-            processor.close()
+        try:
+            if hasattr(processor, "close"):
+                processor.close()
+        finally:
+            if models[2] is not None:
+                release_video_predictor(models[0])
 
     def _adopt_ready_models(self) -> None:
         """Lock held, on the inference thread: raise NotReadyError unless the current
@@ -264,7 +274,7 @@ class Sam3(Vision, EasyResource):
             self._frames_since_propagation = 0
             if self._frame_dir and os.path.isdir(self._frame_dir):
                 shutil.rmtree(self._frame_dir, ignore_errors=True)
-            self._frame_dir = tempfile.mkdtemp(prefix="sam3_frames_")
+            self._frame_dir = new_frame_dir()
 
     @classmethod
     def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
@@ -303,7 +313,7 @@ class Sam3(Vision, EasyResource):
         keep_count = self._max_frames
         drop_count = window_size - keep_count
         new_start = self._window_start + drop_count
-        new_dir = tempfile.mkdtemp(prefix="sam3_frames_")
+        new_dir = new_frame_dir()
         for new_idx in range(keep_count):
             old_idx = drop_count + new_idx
             old_path = os.path.join(self._frame_dir, f"{old_idx}.jpg")
@@ -324,10 +334,11 @@ class Sam3(Vision, EasyResource):
     ) -> List[Detection]:
         processor = processor or self._processor
         pil = numpy_to_pil(image_np)
-        with sam3_amp_context(device or self._device, backend or self._choice.name):
-            state = processor.set_image(pil)
-            state = processor.set_text_prompt(self._label, state)
-        raw = detections_from_processor_state(state, self._label, min_score=self._confidence_threshold)
+        with accelerator_guard():
+            with sam3_amp_context(device or self._device, backend or self._choice.name):
+                state = processor.set_image(pil)
+                state = processor.set_text_prompt(self._label, state)
+            raw = detections_from_processor_state(state, self._label, min_score=self._confidence_threshold)
         return [_to_viam(d) for d in raw]
 
     def _run_image_propagation(self, image_np: np.ndarray, frame_idx: int) -> List[Detection]:
@@ -343,7 +354,16 @@ class Sam3(Vision, EasyResource):
             return
         width, height = self._last_frame_size
         LOGGER.debug(f"Running SAM3 video propagation on {window_size} frames, prompt={self._label!r}")
+        with accelerator_guard():
+            self._propagate_window(width, height)
 
+        self._frames_since_propagation = 0
+        LOGGER.debug(
+            f"Propagation complete: {sum(1 for v in self._detections.values() if v)}/"
+            f"{window_size} frames with detections"
+        )
+
+    def _propagate_window(self, width: int, height: int) -> None:
         predictor = self._video_predictor
         response = predictor.handle_request(
             dict(
@@ -389,13 +409,11 @@ class Sam3(Vision, EasyResource):
             try:
                 predictor.handle_request(dict(type="close_session", session_id=session_id))
             except Exception as err:
+                # Upstream cleanup can synchronize CUDA, so a fault from the
+                # propagation above may first surface here.
+                if is_fatal_accelerator_error(err):
+                    raise
                 LOGGER.debug(f"close_session: {err}")
-
-        self._frames_since_propagation = 0
-        LOGGER.debug(
-            f"Propagation complete: {sum(1 for v in self._detections.values() if v)}/"
-            f"{window_size} frames with detections"
-        )
 
     def _detect_frame(self, image_np: np.ndarray) -> List[Detection]:
         frame_idx = self._save_frame(image_np)
@@ -404,6 +422,8 @@ class Sam3(Vision, EasyResource):
                 try:
                     self._run_video_propagation()
                 except Exception as err:
+                    if is_fatal_accelerator_error(err):
+                        raise
                     LOGGER.warning(f"Video propagation failed ({err}); using per-frame image detection")
                     return self._run_image_propagation(image_np, frame_idx)
             dets = self._detections.get(frame_idx)
@@ -591,7 +611,7 @@ class Sam3(Vision, EasyResource):
             with self._lock:
                 if self._frame_dir:
                     shutil.rmtree(self._frame_dir, ignore_errors=True)
-                    self._frame_dir = tempfile.mkdtemp(prefix="sam3_frames_")
+                    self._frame_dir = new_frame_dir()
                 self._frame_count = 0
                 self._window_start = 0
                 self._frames_since_propagation = 0
