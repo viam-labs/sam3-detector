@@ -9,6 +9,7 @@ import pytest
 
 from models import accelerator, loader
 from models.backend import BackendChoice
+from models.prepare import Preparation
 from models.sam3 import Sam3
 from models.sam3_segments import Sam3Segments
 
@@ -279,6 +280,57 @@ def test_video_predictor_is_shared_and_a_failed_load_is_retried(fake_sam3, monke
     loader.release_video_predictor("cuda")
     assert loader._video_predictors == {}
     assert loader._video_users == {}
+
+
+def test_sam3_service_releases_the_video_predictor_when_closing_the_processor_fails(fake_sam3, monkeypatch):
+    class FakePredictor:
+        def __init__(self, device, backend):
+            pass
+
+    monkeypatch.setattr(loader, "DeviceAwareSam3VideoPredictor", FakePredictor)
+    svc = Sam3.__new__(Sam3)
+    svc._lock = threading.Lock()
+    svc._confidence_threshold = 0.5
+    svc._processor = svc._video_predictor = svc._loaded_from = None
+    device, processor, predictor = svc._load("cuda", "torch")
+    broken = MagicMock()
+    broken.close.side_effect = RuntimeError("close failed")
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        svc._release_models((device, broken, predictor))
+    assert loader._video_predictors == {}
+    processor.close()
+
+
+def test_shared_weights_follow_the_preparation_lifecycle(fake_sam3):
+    """Two services load together, then leave one at a time, through the real Preparation."""
+
+    def preparation():
+        return Preparation(
+            "torch",
+            lambda device: loader.load_image_processor(device, "torch"),
+            release=lambda processor: processor.close(),
+            installed=lambda backend: True,
+            weights=lambda backend, device: None,
+            device=lambda backend: "cuda",
+        )
+
+    left, right = preparation(), preparation()
+    left.start()
+    right.start()
+    assert left.wait(10) and right.wait(10)
+    assert (left.state, right.state) == ("ready", "ready")
+    assert len(fake_sam3) == 1
+    assert left.result.model is right.result.model
+
+    left.cancel()
+    left.wait_unloaded()
+    assert loader._image_models["cuda"] is right.result.model
+
+    right.cancel()
+    right.wait_unloaded()
+    assert loader._image_models == {}
+    assert loader._image_users == {}
 
 
 def test_sam3_service_releases_both_shared_models(fake_sam3, monkeypatch):

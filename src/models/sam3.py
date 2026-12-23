@@ -173,10 +173,12 @@ class Sam3(Vision, EasyResource):
         with self._lock:
             if self._processor is processor:  # closed, not switched
                 self._processor = self._video_predictor = self._loaded_from = None
-        if hasattr(processor, "close"):
-            processor.close()
-        if models[2] is not None:
-            release_video_predictor(models[0])
+        try:
+            if hasattr(processor, "close"):
+                processor.close()
+        finally:
+            if models[2] is not None:
+                release_video_predictor(models[0])
 
     def _adopt_ready_models(self) -> None:
         """Lock held, on the inference thread: raise NotReadyError unless the current
