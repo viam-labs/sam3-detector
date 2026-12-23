@@ -57,7 +57,7 @@ jobs:
       # takes the CPU wheels, which avoids multi-GB CUDA downloads. sam3 imports
       # triton at module level; the CUDA wheels that setup.sh installs on x86_64
       # bring it in, and the CPU wheels don't, so it is installed explicitly.
-      # Keep the versions in step with CUDA_TORCH in setup.sh: sam3 needs
+      # Keep the versions in step with TORCH in setup.sh: sam3 needs
       # torch.jit.script, which torch 2.16 does not have.
       - name: Install torch
         run: pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cpu && pip install triton
