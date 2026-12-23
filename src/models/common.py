@@ -262,8 +262,10 @@ def checkpoint_search_dirs() -> list:
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."),  # repo root
         os.getcwd(),
     ]
-    if os.environ.get("SAM3_ROOT"):  # where download_checkpoint.sh writes
-        search_dirs.append(os.environ["SAM3_ROOT"])
+    # download_checkpoint.sh writes to VIAM_MODULE_DATA, or SAM3_ROOT without it.
+    for var in ("SAM3_ROOT", "VIAM_MODULE_DATA"):
+        if os.environ.get(var):
+            search_dirs.append(os.environ[var])
     if hasattr(sys, "_MEIPASS"):
         search_dirs.insert(0, sys._MEIPASS)
     return search_dirs

@@ -122,3 +122,8 @@ def test_sam3_amp_context_is_a_context_manager():
 
     with sam3_amp_context("cpu", "torch"):
         pass
+
+
+def test_checkpoint_found_in_module_data(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIAM_MODULE_DATA", str(tmp_path))
+    assert str(tmp_path) in checkpoint_search_dirs()

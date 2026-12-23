@@ -49,14 +49,17 @@ That cloud job now packages **source** (seconds, not a 5 GB PyInstaller bundle).
 On the robot, `first_run.sh` then runs `./setup.sh base`. Each service installs its backend and
 downloads its weights in the background after it starts (viam-server’s 2-minute resource timeout
 rules out doing it inside startup); watch `status.state`. The torch backend downloads `sam3.pt`
-with `HF_TOKEN`. See [Backends](#backends) and [Hugging Face access](#hugging-face-access).
+with `HF_TOKEN`. The venv and `sam3.pt` go in the module's persistent data directory
+(`VIAM_MODULE_DATA`), so they survive viam-server re-unpacking the package; without that variable
+(local development) they go in the checkout. Removing or renaming the module discards them.
+See [Backends](#backends) and [Hugging Face access](#hugging-face-access).
 
-If the tree is **already** on the robot with a venv (skip the cloud builder):
+If the tree is **already** on the robot (skip the cloud builder):
 
 ```bash
 cd ~/viam/sam3-detector
-./setup.sh base && ./setup.sh torch && ./login_hf.sh && ./download_checkpoint.sh
-viam module reload-local --part-id=<part-id> --no-build
+./login_hf.sh && ./download_checkpoint.sh   # torch backend only; skip if HF_TOKEN is set on the module
+viam module reload-local --local --part-id=<part-id>   # runs this checkout directly
 ```
 
 Or add a **local** module whose executable is `~/viam/sam3-detector/run.sh`
@@ -159,7 +162,7 @@ PYTHONPATH=src python -m pytest tests -q
 
 `meta.json` entrypoint is generated `start` (gitignored) so cloud reload
 actually runs `./build.sh`. After `./setup.sh` that wrapper execs
-`.venv/bin/python src/main.py`. After `make module` it prefers `dist/main`.
+`.venv/bin/python src/main.py` (viam-server runs use the venv in `VIAM_MODULE_DATA` instead). After `make module` it prefers `dist/main`.
 
 ```bash
 ./run.sh                            # same launcher viam-server uses
