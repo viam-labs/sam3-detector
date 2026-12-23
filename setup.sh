@@ -11,11 +11,12 @@ CUDA_INDEX="https://download.pytorch.org/whl/cu128"
 CPU_INDEX="https://download.pytorch.org/whl/cpu"
 PYTHON_VERSION="3.12"
 
-# Pinned for the CUDA build so the bundled NVIDIA library set (and therefore the
-# tarball size) is reproducible. CUDA 12.8 wheels carry their own CUDA runtime,
-# so target machines need only an NVIDIA driver (>= 525), not the CUDA toolkit.
-CUDA_TORCH="torch==2.9.1"
-CUDA_TORCHVISION="torchvision==0.24.1"
+# Pinned on every platform: sam3 needs torch.jit.script, which torch 2.16 does
+# not have. For CUDA this also keeps the bundled NVIDIA library set (and so the
+# tarball size) reproducible. CUDA 12.8 wheels carry their own CUDA runtime, so
+# target machines need only an NVIDIA driver (>= 525), not the CUDA toolkit.
+TORCH="torch==2.9.1"
+TORCHVISION="torchvision==0.24.1"
 
 . ./detect_target.sh
 
@@ -149,19 +150,19 @@ setup_torch() {
     case "$PLATFORM" in
         linux-rocm)
             echo "Installing PyTorch with ROCm support (AMD GPUs)..."
-            uv pip install torch torchvision --constraint "$CONSTRAINTS" --index-url "$ROCM_INDEX"
+            uv pip install "$TORCH" "$TORCHVISION" --constraint "$CONSTRAINTS" --index-url "$ROCM_INDEX"
             ;;
         linux-cuda)
             echo "Installing PyTorch with CUDA 12.8 support (NVIDIA GPUs)..."
-            uv pip install "$CUDA_TORCH" "$CUDA_TORCHVISION" --constraint "$CONSTRAINTS" --index-url "$CUDA_INDEX"
+            uv pip install "$TORCH" "$TORCHVISION" --constraint "$CONSTRAINTS" --index-url "$CUDA_INDEX"
             ;;
         linux-cpu)
             echo "Installing PyTorch (CPU only)..."
-            uv pip install torch torchvision --constraint "$CONSTRAINTS" --index-url "$CPU_INDEX"
+            uv pip install "$TORCH" "$TORCHVISION" --constraint "$CONSTRAINTS" --index-url "$CPU_INDEX"
             ;;
         *)
             echo "Installing PyTorch (standard, includes MPS on macOS)..."
-            uv pip install torch torchvision --constraint "$CONSTRAINTS"
+            uv pip install "$TORCH" "$TORCHVISION" --constraint "$CONSTRAINTS"
             ;;
     esac
 

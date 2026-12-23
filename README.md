@@ -117,7 +117,7 @@ PYTHONPATH=src python -m pytest tests -q
 Set `backend` on the service attribute: `onnx` (the default) or `torch`.
 
 - **`onnx`** installs [osam](https://github.com/wkentaro/osam) with ONNX Runtime and pulls community ONNX exports of SAM3 (fp16 on NVIDIA, fp32 on CPU). No `HF_TOKEN`, no PyTorch.
-- **`torch`** is for CUDA video tracking on `sam3`; it needs `HF_TOKEN` (see [Hugging Face access](#hugging-face-access)).
+- **`torch`** is for CUDA video tracking on `sam3`; it needs `HF_TOKEN` (see [Hugging Face access](#hugging-face-access)). Video tracking also compiles a small extension on first use, so the machine needs a C compiler and Python headers (`apt install build-essential python3-dev` on Debian and Ubuntu); without them `sam3` logs a warning and detects per frame.
 - `SAM3_BACKEND` (module environment) still works but is deprecated; the attribute wins when both are set.
 - The first start installs the backend and downloads weights in the background, so the service answers `status` right away. Watch `status.state` (`installing`, `downloading weights`, `loading`, `ready`, `failed`); detection calls fail with a "still preparing" error until it is `ready`.
 - To switch, change `backend`; no need to delete `.first_run_succeeded`. A failed preparation is retried on the next reconfigure.

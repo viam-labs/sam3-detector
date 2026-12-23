@@ -7,13 +7,22 @@ the ONNX backend needs. No torch or sam3 imports.
 
 from __future__ import annotations
 
+import base64
 import os
 import threading
 from typing import Callable, Dict, Optional
 
 import numpy as np
+from viam.logging import getLogger
+
+LOGGER = getLogger(__name__)
 
 MODEL = "sam3"
+
+# A one-node ONNX model, y = x + x on one float, for _shrink_cuda_arena().
+_TINY_MODEL = base64.b64decode(
+    "CAgSADo1Cg4KAXgKAXgSAXkiA0FkZBIBZ1oPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCBAoAEBE="
+)
 
 # ponytail: one lock serializes sam3 + sam3-segments on the shared model;
 # fine for a prototype, revisit if two services need concurrent throughput.
@@ -46,6 +55,30 @@ def release_client(device: str) -> None:
             client = _CLIENTS.pop(device)
             with _LOCK:
                 client.close()
+            if device == "cuda":
+                _shrink_cuda_arena()
+
+
+def _shrink_cuda_arena() -> None:
+    """Give the closed model's memory back to the GPU, for the torch backend.
+
+    osam's sessions share one process-wide CUDA arena, which keeps their memory
+    (about 3 GB) after they close. onnxruntime only shrinks an arena at the end
+    of a run, so run a tiny model on it.
+    """
+    try:
+        import onnxruntime
+
+        options = onnxruntime.SessionOptions()
+        options.add_session_config_entry("session.use_env_allocators", "1")
+        session = onnxruntime.InferenceSession(_TINY_MODEL, options, providers=["CUDAExecutionProvider"])
+        run_options = onnxruntime.RunOptions()
+        run_options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
+        session.run(None, {"x": np.ones(1, dtype=np.float32)}, run_options)
+    except Exception as err:
+        LOGGER.warning(
+            f"could not return ONNX Runtime's GPU memory; it stays reserved until the module restarts: {err}"
+        )
 
 
 def _create_client(device: str):
