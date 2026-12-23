@@ -222,6 +222,7 @@ def _fake_loads(monkeypatch, load=lambda: None):
     monkeypatch.setattr(onnx_processor, "_create_client", create)
     monkeypatch.setattr(onnx_processor, "_CLIENTS", {})
     monkeypatch.setattr(onnx_processor, "_USERS", {})
+    monkeypatch.setattr(onnx_processor, "_shrink_cuda_arena", lambda: None)
     return made
 
 
@@ -259,3 +260,80 @@ def test_last_user_unloads_the_client(monkeypatch):
         second.set_text_prompt("cup", second.set_image(Image.new("RGB", (W, H))))
     load_image_processor("cuda", "onnx")
     assert len(made) == 2
+
+
+def test_last_cuda_user_shrinks_the_arena_after_closing(monkeypatch):
+    from models import onnx_processor
+
+    made = _fake_loads(monkeypatch)
+    closed_at_shrink = []
+    monkeypatch.setattr(onnx_processor, "_shrink_cuda_arena", lambda: closed_at_shrink.append(made[-1].closed))
+    for device in ("cuda", "cuda", "cpu"):
+        onnx_processor.acquire_client(device)
+    onnx_processor.release_client("cpu")
+    onnx_processor.release_client("cuda")
+    assert closed_at_shrink == []
+    made[-1] = made[0]
+    onnx_processor.release_client("cuda")
+    assert closed_at_shrink == [1]
+
+
+def _fake_arena_ort(monkeypatch, run):
+    import sys
+    import types
+
+    class Options:
+        def __init__(self):
+            self.entries = {}
+
+        def add_session_config_entry(self, key, value):
+            self.entries[key] = value
+
+        add_run_config_entry = add_session_config_entry
+
+    class InferenceSession:
+        def __init__(self, model, options, providers):
+            self.options, self.providers = options, providers
+
+        def run(self, outputs, feeds, run_options):
+            run(self, run_options)
+
+    ort = types.ModuleType("onnxruntime")
+    ort.SessionOptions = ort.RunOptions = Options
+    ort.InferenceSession = InferenceSession
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+
+
+def test_shrink_runs_on_the_shared_cuda_arena(monkeypatch):
+    from models.onnx_processor import _shrink_cuda_arena
+
+    runs = []
+    _fake_arena_ort(monkeypatch, lambda s, ro: runs.append((s.providers, s.options.entries, ro.entries)))
+    _shrink_cuda_arena()
+    assert runs == [
+        (
+            ["CUDAExecutionProvider"],
+            {"session.use_env_allocators": "1"},
+            {"memory.enable_memory_arena_shrinkage": "gpu:0"},
+        )
+    ]
+
+
+def test_failed_shrink_does_not_stop_the_unload(monkeypatch):
+    from models.onnx_processor import _shrink_cuda_arena
+
+    def fail(session, run_options):
+        raise RuntimeError("no CUDA")
+
+    _fake_arena_ort(monkeypatch, fail)
+    _shrink_cuda_arena()
+
+
+def test_tiny_model_is_valid():
+    import pytest
+
+    from models.onnx_processor import _TINY_MODEL
+
+    ort = pytest.importorskip("onnxruntime")
+    session = ort.InferenceSession(_TINY_MODEL, providers=["CPUExecutionProvider"])
+    assert session.run(None, {"x": np.ones(1, dtype=np.float32)})[0].tolist() == [2.0]
