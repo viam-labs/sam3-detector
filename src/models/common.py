@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import os
 import sys
@@ -35,6 +36,19 @@ async def run_inference(fn: Callable[..., T], *args) -> T:
     return await asyncio.get_running_loop().run_in_executor(_INFERENCE_EXECUTOR, fn, *args)
 
 
+def submit_inference(fn: Callable[[], object]) -> None:
+    """Queue fn on the inference thread, after the work already queued there."""
+    _INFERENCE_EXECUTOR.submit(fn)
+
+
+def free_gpu_memory() -> None:
+    """Return the memory of dropped torch models to the GPU, for the other backend."""
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def warm_up_inference(fn: Callable[[], object], what: str) -> None:
     """Queue fn on the inference thread without waiting for it.
 
@@ -50,7 +64,7 @@ def warm_up_inference(fn: Callable[[], object], what: str) -> None:
         except Exception as err:  # a failed warm-up must not break the service
             LOGGER.warning(f"Warm-up of {what} failed ({err}); the first call will be slower")
 
-    _INFERENCE_EXECUTOR.submit(run)
+    submit_inference(run)
 
 
 # Official SAM 3 checkpoint. SAM 3.1 multiplex is a separate (incompatible)
@@ -159,17 +173,6 @@ def torch_build_info() -> Dict[str, str]:
     return {"torch_version": torch.__version__, "torch_gpu_support": gpu_support}
 
 
-def backend() -> str:
-    """Inference backend from SAM3_BACKEND: "onnx" or (default) "torch".
-
-    An env var, not a service attribute: setup.sh and first_run.sh read it
-    before any service config exists.
-    """
-    if os.environ.get("SAM3_BACKEND", "").strip().lower() == "onnx":
-        return "onnx"
-    return "torch"
-
-
 def onnx_device() -> str:
     """The ONNX device rule, shared by first_run.sh (weight pull) and runtime.
 
@@ -183,9 +186,9 @@ def onnx_device() -> str:
     return "cpu"
 
 
-def runtime_info() -> Dict[str, str]:
+def runtime_info(backend: str) -> Dict[str, str]:
     """Backend details for do_command status."""
-    if backend() != "onnx":
+    if backend != "onnx":
         return {"backend": "torch", **torch_build_info()}
     import importlib.metadata
 
@@ -250,9 +253,9 @@ def _accelerator_init_error() -> Optional[str]:
     return None
 
 
-def select_device() -> str:
+def select_device(backend: str) -> str:
     """Pick cuda, mps, or cpu. Logs the choice (warning on CPU fallback)."""
-    if backend() == "onnx":
+    if backend == "onnx":
         device = onnx_device()
         if device == "cuda":
             LOGGER.info("Using GPU via onnxruntime CUDAExecutionProvider")
@@ -282,7 +285,7 @@ def select_device() -> str:
     return "cpu"
 
 
-def sam3_amp_context(device: str):
+def sam3_amp_context(device: str, backend: str):
     """Run SAM3 CUDA forwards under bfloat16 autocast.
 
     Recent SAM3 fused kernels (`sam3.perflib.fused.addmm_act`) cast activations
@@ -292,7 +295,7 @@ def sam3_amp_context(device: str):
     """
     from contextlib import nullcontext
 
-    if backend() == "onnx":
+    if backend == "onnx":
         return nullcontext()
 
     import torch
@@ -309,6 +312,10 @@ def checkpoint_search_dirs() -> list:
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."),  # repo root
         os.getcwd(),
     ]
+    # download_checkpoint.sh writes to VIAM_MODULE_DATA, or SAM3_ROOT without it.
+    for var in ("SAM3_ROOT", "VIAM_MODULE_DATA"):
+        if os.environ.get(var):
+            search_dirs.append(os.environ[var])
     if hasattr(sys, "_MEIPASS"):
         search_dirs.insert(0, sys._MEIPASS)
     return search_dirs

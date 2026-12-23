@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from models import accelerator, loader
+from models.backend import BackendChoice
 from models.sam3 import Sam3
 from models.sam3_segments import Sam3Segments
 
@@ -69,8 +70,8 @@ def fake_sam3(monkeypatch):
     monkeypatch.setattr(builder_module, "build_sam3_image_model", build_image_model)
     monkeypatch.setattr(processor_module, "Sam3Processor", FakeProcessor)
     monkeypatch.setattr(loader, "resolve_checkpoint_path", lambda: "/fake/sam3.pt")
-    monkeypatch.setattr(loader, "_image_models", {})
-    monkeypatch.setattr(loader, "_video_predictors", {})
+    for cache in ("_image_models", "_image_users", "_video_predictors", "_video_users"):
+        monkeypatch.setattr(loader, cache, {})
     return built
 
 
@@ -200,13 +201,14 @@ def test_cpu_build_that_needs_cuda_raises_an_actionable_error(fake_sam3, monkeyp
     monkeypatch.setattr(builder_module, "build_sam3_image_model", build_image_model)
 
     with pytest.raises(AcceleratorRequiredError, match="cannot fall back to cpu"):
-        loader.load_image_processor("cpu")
+        loader.load_image_processor("cpu", "torch")
     assert loader._image_models == {}
+    assert loader._image_users == {}
 
 
 def test_two_resources_share_one_image_model(fake_sam3):
-    left = loader.load_image_processor("cuda", confidence_threshold=0.3)
-    right = loader.load_image_processor("cuda", confidence_threshold=0.7)
+    left = loader.load_image_processor("cuda", "torch", confidence_threshold=0.3)
+    right = loader.load_image_processor("cuda", "torch", confidence_threshold=0.7)
 
     assert len(fake_sam3) == 1
     assert left.model is right.model
@@ -216,18 +218,48 @@ def test_two_resources_share_one_image_model(fake_sam3):
 
 
 def test_each_device_gets_its_own_image_model(fake_sam3):
-    on_gpu = loader.load_image_processor("cuda")
-    on_cpu = loader.load_image_processor("cpu")
+    on_gpu = loader.load_image_processor("cuda", "torch")
+    on_cpu = loader.load_image_processor("cpu", "torch")
 
     assert len(fake_sam3) == 2
     assert on_gpu.model is not on_cpu.model
+
+
+def test_image_model_is_unloaded_when_its_last_user_closes(fake_sam3):
+    left = loader.load_image_processor("cuda", "torch")
+    right = loader.load_image_processor("cuda", "torch")
+
+    left.close()
+    left.close()  # a second close must not take the other resource's share
+    assert loader._image_models["cuda"] is right.model
+
+    right.close()
+    assert loader._image_models == {}
+    assert loader._image_users == {}
+
+    loader.load_image_processor("cuda", "torch")
+    assert len(fake_sam3) == 2
+
+
+def test_failed_processor_build_does_not_keep_the_image_model_loaded(fake_sam3, monkeypatch):
+    import sam3.model.sam3_image_processor as processor_module
+
+    def broken_processor(model, device, confidence_threshold):
+        raise ValueError("bad threshold")
+
+    monkeypatch.setattr(processor_module, "Sam3Processor", broken_processor)
+
+    with pytest.raises(ValueError, match="bad threshold"):
+        loader.load_image_processor("cuda", "torch")
+    assert loader._image_models == {}
+    assert loader._image_users == {}
 
 
 def test_video_predictor_is_shared_and_a_failed_load_is_retried(fake_sam3, monkeypatch):
     attempts = []
 
     class FakePredictor:
-        def __init__(self, device):
+        def __init__(self, device, backend):
             attempts.append(device)
             if len(attempts) == 1:
                 raise RuntimeError("checkpoint is truncated")
@@ -241,6 +273,31 @@ def test_video_predictor_is_shared_and_a_failed_load_is_retried(fake_sam3, monke
 
     assert first is second
     assert attempts == ["cuda", "cuda"]
+
+    loader.release_video_predictor("cuda")
+    assert loader._video_predictors["cuda"] is first
+    loader.release_video_predictor("cuda")
+    assert loader._video_predictors == {}
+    assert loader._video_users == {}
+
+
+def test_sam3_service_releases_both_shared_models(fake_sam3, monkeypatch):
+    class FakePredictor:
+        def __init__(self, device, backend):
+            pass
+
+    monkeypatch.setattr(loader, "DeviceAwareSam3VideoPredictor", FakePredictor)
+    svc = Sam3.__new__(Sam3)
+    svc._lock = threading.Lock()
+    svc._confidence_threshold = 0.5
+    svc._processor = svc._video_predictor = svc._loaded_from = None
+
+    models = svc._load("cuda", "torch")
+    assert set(loader._image_models) == set(loader._video_predictors) == {"cuda"}
+
+    svc._release_models(models)
+    assert loader._image_models == {}
+    assert loader._video_predictors == {}
 
 
 class _MasksThatFaultOnReadback:
@@ -272,6 +329,7 @@ def test_segments_fault_while_copying_masks_to_cpu_restarts_the_module(exits, mo
     svc._processor = processor
     svc._label = "stemless wine glass"
     svc._confidence_threshold = 0.5
+    svc._choice = BackendChoice("torch", "default")
 
     with pytest.raises(RuntimeError, match="unspecified launch failure"):
         svc._sam3_text_prompt(np.zeros((80, 100, 3), dtype=np.uint8))
@@ -305,8 +363,7 @@ def test_tracker_does_not_fall_back_to_image_detection_on_a_dead_context(exits, 
     assert exits.done.wait(timeout=2)
 
 
-def test_onnx_segments_launch_failure_restarts_the_module(exits, monkeypatch):
-    monkeypatch.setenv("SAM3_BACKEND", "onnx")
+def test_onnx_segments_launch_failure_restarts_the_module(exits):
     from models.onnx_processor import OsamProcessor
 
     client = MagicMock()
@@ -317,6 +374,7 @@ def test_onnx_segments_launch_failure_restarts_the_module(exits, monkeypatch):
     svc._processor = OsamProcessor(client, confidence_threshold=0.5)
     svc._label = "stemless wine glass"
     svc._confidence_threshold = 0.5
+    svc._choice = BackendChoice("onnx", "default")
 
     with pytest.raises(Exception, match="CUDA failure 719"):
         svc._sam3_text_prompt(np.zeros((80, 100, 3), dtype=np.uint8))
@@ -324,8 +382,7 @@ def test_onnx_segments_launch_failure_restarts_the_module(exits, monkeypatch):
     assert exits.calls == [1]
 
 
-def test_onnx_detector_launch_failure_restarts_the_module(exits, monkeypatch):
-    monkeypatch.setenv("SAM3_BACKEND", "onnx")
+def test_onnx_detector_launch_failure_restarts_the_module(exits):
     from models.onnx_processor import OsamProcessor
 
     client = MagicMock()
@@ -335,6 +392,7 @@ def test_onnx_detector_launch_failure_restarts_the_module(exits, monkeypatch):
     svc._processor = OsamProcessor(client, confidence_threshold=0.5)
     svc._label = "cup"
     svc._confidence_threshold = 0.5
+    svc._choice = BackendChoice("onnx", "default")
 
     with pytest.raises(Exception, match="CUDA failure 719"):
         svc._run_image_on_array(np.zeros((80, 100, 3), dtype=np.uint8))

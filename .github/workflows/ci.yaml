@@ -53,7 +53,7 @@ jobs:
           python-version: '3.11'
           cache: pip
 
-      # requirements.txt leaves torch out so setup.sh can pick a GPU build. CI
+      # requirements-torch.txt leaves torch out so setup.sh can pick a GPU build. CI
       # takes the CPU wheels, which avoids multi-GB CUDA downloads. sam3 imports
       # triton at module level; the CUDA wheels that setup.sh installs on x86_64
       # bring it in, and the CPU wheels don't, so it is installed explicitly.
@@ -63,7 +63,7 @@ jobs:
         run: pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cpu && pip install triton
 
       - name: Install dependencies
-        run: pip install -r requirements.txt pytest pytest-timeout
+        run: pip install -r requirements-base.txt -r requirements-torch.txt pytest pytest-timeout
 
       # Catches syntax errors in files no test imports, such as the entrypoint.
       - name: Compile

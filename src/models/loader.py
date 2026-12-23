@@ -6,19 +6,20 @@ GPU detection path as sam2-detector (cuda / mps / cpu) works here.
 
 Weights are loaded once per process and shared by every resource. A machine
 with a left and a right segmenter would otherwise hold two identical copies of
-a multi-GB model on the same GPU.
+a multi-GB model on the same GPU. They are unloaded when the last resource
+using them closes or switches backend.
 """
 
 from __future__ import annotations
 
 import inspect
+import threading
 from typing import Any, Dict, Optional
 
 from viam.logging import getLogger
 
-from models.accelerator import accelerator_guard
+from models.accelerator import restart_on_lost_context
 from models.common import (
-    backend,
     resolve_checkpoint_path,
     sam3_amp_context,
     select_device,
@@ -29,57 +30,85 @@ from models.common import (
 LOGGER = getLogger(__name__)
 
 
-# Keyed by device. Never unloaded: the weights live as long as the process.
+# Keyed by device and counted per user: the last service to leave the PyTorch
+# backend unloads the weights. Not the inference lock, so loading a model does
+# not stall a service that is already running.
+_MODELS_LOCK = threading.Lock()
 _image_models: Dict[str, Any] = {}
+_image_users: Dict[str, int] = {}
 _video_predictors: Dict[str, "DeviceAwareSam3VideoPredictor"] = {}
+_video_users: Dict[str, int] = {}
 
 
-def _shared_image_model(device: str):
-    """Return the SAM3 image model for `device`, loading it on first use."""
-    with accelerator_guard():
+def _acquire_image_model(device: str):
+    """Return the shared SAM3 image model for `device`, loading it for the first user."""
+    with _MODELS_LOCK, restart_on_lost_context():
         model = _image_models.get(device)
-        if model is not None:
+        if model is None:
+            from sam3.model_builder import build_sam3_image_model
+
+            checkpoint_path = resolve_checkpoint_path()
+            LOGGER.debug(f"Loading SAM3 image model (checkpoint={checkpoint_path}) on {device}")
+            try:
+                model = build_sam3_image_model(
+                    checkpoint_path=checkpoint_path,
+                    load_from_HF=False,
+                    device=device,
+                    eval_mode=True,
+                    enable_segmentation=True,
+                )
+            except Exception as err:
+                raise wrap_model_build_error(err, device) from err
+            _image_models[device] = model
+        else:
             LOGGER.debug(f"Reusing the SAM3 image model already loaded on {device}")
-            return model
-
-        from sam3.model_builder import build_sam3_image_model
-
-        checkpoint_path = resolve_checkpoint_path()
-        LOGGER.debug(f"Loading SAM3 image model (checkpoint={checkpoint_path}) on {device}")
-        try:
-            model = build_sam3_image_model(
-                checkpoint_path=checkpoint_path,
-                load_from_HF=False,
-                device=device,
-                eval_mode=True,
-                enable_segmentation=True,
-            )
-        except Exception as err:
-            raise wrap_model_build_error(err, device) from err
-        _image_models[device] = model
+        _image_users[device] = _image_users.get(device, 0) + 1
         return model
 
 
-def load_image_processor(device: str, confidence_threshold: float = 0.5):
+def _release(models: Dict[str, Any], users: Dict[str, int], device: str) -> None:
+    with _MODELS_LOCK:
+        users[device] -= 1
+        if users[device] == 0:
+            del users[device]
+            del models[device]
+
+
+class _ReleaseOnce:
+    """Close hook for a processor: undoes its one acquire, however often it is called."""
+
+    def __init__(self, device: str):
+        self._device: Optional[str] = device
+
+    def __call__(self) -> None:
+        device, self._device = self._device, None
+        if device is not None:
+            _release(_image_models, _image_users, device)
+
+
+def load_image_processor(device: str, backend: str, confidence_threshold: float = 0.5):
     """Build a Sam3Processor on `device` around the shared SAM3 image model, or
-    an OsamProcessor (ONNX Runtime via osam) when SAM3_BACKEND=onnx.
+    an OsamProcessor (ONNX Runtime via osam) when backend is "onnx".
 
     The processor is per resource because it holds that resource's confidence
-    threshold. Only the weights behind it are shared.
+    threshold. Only the weights behind it are shared. Either kind has a
+    `close()` that gives up this resource's use of the weights.
     """
-    if backend() == "onnx":
-        from models.onnx_processor import OsamProcessor, get_client
+    if backend == "onnx":
+        from models.onnx_processor import OsamProcessor, acquire_client, release_client
 
-        return OsamProcessor(get_client(device), confidence_threshold=confidence_threshold)
+        return OsamProcessor(acquire_client(device), confidence_threshold, release=lambda: release_client(device))
 
     from sam3.model.sam3_image_processor import Sam3Processor
 
-    with accelerator_guard():
-        return Sam3Processor(
-            _shared_image_model(device),
-            device=device,
-            confidence_threshold=confidence_threshold,
-        )
+    model = _acquire_image_model(device)
+    try:
+        processor = Sam3Processor(model, device=device, confidence_threshold=confidence_threshold)
+    except BaseException:
+        _release(_image_models, _image_users, device)
+        raise
+    processor.close = _ReleaseOnce(device)
+    return processor
 
 
 class DeviceAwareSam3VideoPredictor:
@@ -90,13 +119,14 @@ class DeviceAwareSam3VideoPredictor:
     reset_session, close_session.
     """
 
-    def __init__(self, device: str):
+    def __init__(self, device: str, backend: str = "torch"):
         from sam3.model.sam3_base_predictor import Sam3BasePredictor
         from sam3.model_builder import build_sam3_video_model
 
         checkpoint_path = resolve_checkpoint_path()
         LOGGER.debug(f"Loading SAM3 video model (checkpoint={checkpoint_path}) on {device}")
         self.device = device
+        self.backend = backend
         self._base = Sam3BasePredictor()
         self._base.async_loading_frames = False
         self._base.video_loader_type = "cv2"
@@ -118,7 +148,7 @@ class DeviceAwareSam3VideoPredictor:
         return self._base.handle_request(request)
 
     def handle_stream_request(self, request: dict):
-        with sam3_amp_context(self.device):
+        with sam3_amp_context(self.device, self.backend):
             yield from self._base.handle_stream_request(request)
 
     def _add_prompt(self, request: dict) -> dict:
@@ -165,37 +195,44 @@ class DeviceAwareSam3VideoPredictor:
         filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
 
         with torch.inference_mode():
-            with sam3_amp_context(self.device):
+            with sam3_amp_context(self.device, self.backend):
                 frame_idx, outputs = self._base.model.add_prompt(**filtered_kwargs)
         return {"frame_index": frame_idx, "outputs": outputs}
 
 
-def load_video_predictor(device: str) -> Optional[Any]:
-    """Return the video predictor for `device`, loading it on first use.
+def load_video_predictor(device: str, backend: str = "torch") -> Optional[Any]:
+    """Return the shared video predictor for `device`, loading it for the first user.
 
     One predictor serves every resource: each propagation runs in its own
-    session, and `accelerator_guard` keeps sessions from interleaving.
+    session, and `accelerator_guard` keeps sessions from interleaving. Pair
+    each call with `release_video_predictor`.
 
     The official video I/O path still calls `.cuda()` in places despite the
     wrapper, so this can raise on mps/cpu; callers should fall back to the
     image processor if it does. A failed load is not cached.
     """
-    with accelerator_guard():
+    with _MODELS_LOCK, restart_on_lost_context():
         predictor = _video_predictors.get(device)
         if predictor is None:
-            predictor = DeviceAwareSam3VideoPredictor(device=device)
+            predictor = DeviceAwareSam3VideoPredictor(device=device, backend=backend)
             _video_predictors[device] = predictor
         else:
             LOGGER.debug(f"Reusing the SAM3 video model already loaded on {device}")
+        _video_users[device] = _video_users.get(device, 0) + 1
         return predictor
 
 
-def video_predictor_supported(device: str) -> bool:
+def release_video_predictor(device: str) -> None:
+    """Undo one load_video_predictor(); the last user unloads the model."""
+    _release(_video_predictors, _video_users, device)
+
+
+def video_predictor_supported(device: str, backend: str) -> bool:
     """SAM3's video I/O still contains `.cuda()` calls unless frames are
     offloaded. We enable the video path on CUDA; image-processor fallback
     everywhere else (including MPS).
     """
-    return device == "cuda" and backend() == "torch"
+    return device == "cuda" and backend == "torch"
 
 
 # Re-export so callers can `from models.loader import select_device`.

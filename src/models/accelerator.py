@@ -126,6 +126,17 @@ def request_module_restart(err: BaseException) -> None:
 
 
 @contextmanager
+def restart_on_lost_context() -> Iterator[None]:
+    """Request a module restart if the block fails with a lost CUDA context."""
+    try:
+        yield
+    except Exception as err:
+        if is_fatal_accelerator_error(err):
+            request_module_restart(err)
+        raise
+
+
+@contextmanager
 def accelerator_guard() -> Iterator[None]:
     """Serialize a block of SAM3 work across every resource in this process.
 
@@ -133,10 +144,5 @@ def accelerator_guard() -> Iterator[None]:
     faults asynchronously, so one usually surfaces at `.cpu()` rather than at
     the forward pass that caused it.
     """
-    with ACCELERATOR_LOCK:
-        try:
-            yield
-        except Exception as err:
-            if is_fatal_accelerator_error(err):
-                request_module_restart(err)
-            raise
+    with ACCELERATOR_LOCK, restart_on_lost_context():
+        yield

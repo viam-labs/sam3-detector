@@ -1,20 +1,24 @@
 #!/bin/sh
-# Download facebook/sam3 → checkpoints/sam3.pt after Hugging Face access is approved.
+# Download facebook/sam3 → checkpoints/sam3.pt (under
+# VIAM_MODULE_DATA when viam-server sets it) after Hugging Face access is approved.
 set -e
 cd "$(dirname "$0")"
 SAM3_ROOT="$(pwd)"
 # shellcheck disable=SC1091
 . ./load_hf_env.sh
+# shellcheck disable=SC1091
+. ./module_paths.sh
+export DATA_DIR
 
 # huggingface_hub installs `hf` here; many shells omit ~/.local/bin from PATH.
 export PATH="$HOME/.local/bin:$PATH"
 
-if [ -x .venv/bin/python ]; then
-    PYTHON=".venv/bin/python"
+if [ -x "$VENV/bin/python" ]; then
+    PYTHON="$VENV/bin/python"
 elif command -v python3 >/dev/null 2>&1; then
     PYTHON="python3"
 else
-    echo "ERROR: python3 not found. Install Python 3.12+ or create .venv with ./setup.sh" >&2
+    echo "ERROR: python3 not found. Install Python 3.12+ or create a venv with ./setup.sh" >&2
     exit 1
 fi
 
@@ -59,17 +63,34 @@ EOF
 
 echo "Downloading facebook/sam3 (sam3.pt). This is several GB."
 "$PYTHON" - <<'EOF'
+import glob
 import os
 import shutil
+import tempfile
+import time
 
 from huggingface_hub import hf_hub_download
 
 repo, ckpt, cfg = "facebook/sam3", "sam3.pt", "config.json"
 token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-os.makedirs("checkpoints", exist_ok=True)
+ckpt_dir = os.path.join(os.environ["DATA_DIR"], "checkpoints")
+os.makedirs(ckpt_dir, exist_ok=True)
 hf_hub_download(repo, cfg, token=token)
 src = hf_hub_download(repo, ckpt, token=token)
-dest = os.path.abspath(os.path.join("checkpoints", ckpt))
-shutil.copy(src, dest)
+dest = os.path.join(ckpt_dir, ckpt)
+# A killed copy leaves its temporary file; writers still going touch theirs.
+for stale in glob.glob(os.path.join(glob.escape(ckpt_dir), ckpt + ".*.tmp")):
+    if time.time() - os.path.getmtime(stale) > 3600:
+        os.remove(stale)
+# Rename into place, from a file of this process's own: neither an interrupted
+# copy nor another download may leave a truncated sam3.pt.
+fd, tmp = tempfile.mkstemp(dir=ckpt_dir, prefix=ckpt + ".", suffix=".tmp")
+os.close(fd)
+try:
+    shutil.copy(src, tmp)
+    os.replace(tmp, dest)
+except BaseException:
+    os.remove(tmp)
+    raise
 print(f"Ready: {dest}")
 EOF

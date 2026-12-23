@@ -2,8 +2,9 @@
 Test script: connects to a Viam robot, pulls frames from a camera,
 runs SAM3 text-prompt detection (no bounding box), and saves annotated output.
 
-Usage:
-    PYTHONPATH=src python test_camera.py [--num-frames 20] [--label "stemless wine glass"]
+Usage, after ./setup.sh base (the backend and its weights install on first use;
+SAM3_BACKEND=torch picks torch, which needs HF_TOKEN):
+    PYTHONPATH=src .venv/bin/python test_camera.py [--num-frames 20] [--label "stemless wine glass"]
 """
 
 import asyncio
@@ -19,9 +20,11 @@ from viam.components.camera import Camera
 from viam.robot.client import RobotClient
 from viam.rpc.dial import DialOptions
 
+from models.backend import resolve_backend
 from models.boxes import detections_from_processor_state
-from models.common import numpy_to_pil, select_device
+from models.common import numpy_to_pil
 from models.loader import load_image_processor
+from models.prepare import Preparation
 
 env_path = os.path.join(os.path.dirname(__file__), "..", "viam.env")
 if os.path.exists(env_path):
@@ -55,6 +58,15 @@ async def main():
         print("Set VIAM_API_KEY and VIAM_API_KEY_ID (or put them in ../viam.env)")
         return
 
+    # Before capturing: installing or downloading can fail or take minutes.
+    backend = resolve_backend({}).name
+    print(f"Preparing the {backend} backend (first run installs it and downloads weights)...")
+    prep = Preparation(backend, lambda device: load_image_processor(device, backend, confidence_threshold=0.5))
+    prep.start()
+    prep.wait(None)
+    prep.require_ready()
+    processor = prep.result
+
     print(f"Connecting to {ROBOT_ADDRESS}...")
     robot = await RobotClient.at_address(
         ROBOT_ADDRESS,
@@ -86,10 +98,7 @@ async def main():
 
     await robot.close()
 
-    device = select_device()
-    print(f"\nLoading SAM3 image processor on {device}...")
-    print(f"Text prompt (no bounding box): {label!r}")
-    processor = load_image_processor(device, confidence_threshold=0.5)
+    print(f"\nText prompt (no bounding box): {label!r}")
 
     print("Running per-frame text prompts...")
     t0 = time.time()

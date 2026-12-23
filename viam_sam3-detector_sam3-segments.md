@@ -40,6 +40,7 @@ Unlike `sam2-segments`, this model does **not** need an upstream 2D detector or 
 | `highlighting_on` | bool | Optional | When true, images returned by `capture_all_from_camera` have SAM3 masks overlaid at 50% opacity. Default: `false`. |
 | `highlight_color` | object | Optional | RGB color used for the mask overlay. Default: `{ "r": 0, "g": 255, "b": 0 }`. |
 | `debug` | bool | Optional | When true, also return a `debug_<label>_before_cleaning` point cloud. Default: `false`. |
+| `backend` | string | Optional | `onnx` (default) or `torch`. `torch` needs `HF_TOKEN` in the module environment. Changing it reinstalls and reloads in the background. |
 
 ### Example Configuration
 
@@ -94,7 +95,9 @@ Returns `detections_supported=True, object_point_clouds_supported=True`.
 }
 ```
 
-Returns current configuration: camera name, optional detector name, label, confidence threshold, model name, device, depth threshold, min points, plus torch GPU build info.
+Returns current configuration: camera name, optional detector name, label, confidence threshold, model name, device, depth threshold, min points, plus the preparation fields and runtime info.
+
+The state fields below are reported while the backend is still preparing, so check `status` after the first start or after changing `backend`: `state` (`installing`, `downloading weights`, `loading`, `ready` or `failed`), `error`, `backend` and `backend_source` (`attribute`, `env` or `default`). Detections raise a "still preparing" error until `state` is `ready`; the runtime fields (`onnxruntime_version` and `providers`, or `torch_version` and `torch_gpu_support`) appear once it is.
 
 ## Camera requirements
 

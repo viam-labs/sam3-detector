@@ -36,9 +36,9 @@ def test_sam3_model_builder_imports_after_tqdm_silence():
     from sam3.model_builder import build_sam3_image_model
 
     assert callable(build_sam3_image_model)
-    assert video_predictor_supported("cuda") is True
-    assert video_predictor_supported("cpu") is False
-    assert video_predictor_supported("mps") is False
+    assert video_predictor_supported("cuda", "torch") is True
+    assert video_predictor_supported("cpu", "torch") is False
+    assert video_predictor_supported("mps", "torch") is False
 
 
 def test_model_id_is_public_sam3_not_sam2():
@@ -120,7 +120,7 @@ def test_unrelated_error_is_not_rewritten():
 def test_sam3_amp_context_is_a_context_manager():
     from models.common import sam3_amp_context
 
-    with sam3_amp_context("cpu"):
+    with sam3_amp_context("cpu", "torch"):
         pass
 
 
@@ -191,3 +191,8 @@ def test_gated_checkpoint_error_wins_over_the_gpu_explanation():
 
     err = RuntimeError("401 Client Error: cannot access gated repo facebook/sam3")
     assert isinstance(wrap_model_build_error(err, "cpu"), GatedCheckpointError)
+
+
+def test_checkpoint_found_in_module_data(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIAM_MODULE_DATA", str(tmp_path))
+    assert str(tmp_path) in checkpoint_search_dirs()
