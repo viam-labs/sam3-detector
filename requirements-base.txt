@@ -1,6 +1,6 @@
 # Shared by every backend. first_run.sh installs this; backend installs
 # (./setup.sh onnx|torch) pin these to their installed versions.
-viam-sdk==0.84.0
+viam-sdk==0.86.1
 typing-extensions
 numpy>=1.26,<2
 pillow
